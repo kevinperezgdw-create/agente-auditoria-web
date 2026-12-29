@@ -1,0 +1,279 @@
+"""Extractor y limpiador de solo lectura (GET) para la REST API de WordPress + Elementor.
+
+Utiliza únicamente la librería estándar de Python para facilitar la replicación
+en otros sitios WordPress y el despliegue en Google Cloud.
+"""
+
+from __future__ import annotations
+
+import base64
+import html
+import json
+import os
+import urllib.error
+import urllib.parse
+import urllib.request
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any
+
+HEADING_AND_TEXT_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6", "p", "li"}
+SKIP_TAGS = {"script", "style", "noscript", "svg"}
+DEFAULT_TIMEOUT = 60
+DEFAULT_PER_PAGE = 100
+USER_AGENT = "AgenteAuditoriaWeb/1.0"
+
+
+# ---------------------------------------------------------------------------
+# Configuración y seguridad
+# ---------------------------------------------------------------------------
+
+def load_wp_config(config_path: Path) -> dict[str, str]:
+    """Carga wp_url, wp_user y wp_app_password desde entorno o config.json."""
+    file_cfg: dict[str, Any] = {}
+    if config_path.exists():
+        loaded = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        if isinstance(loaded, dict):
+            file_cfg = loaded
+
+    wp_url = (
+        os.environ.get("WP_URL", "").strip()
+        or str(file_cfg.get("wp_url", "")).strip()
+    )
+    wp_user = (
+        os.environ.get("WP_USER", "").strip()
+        or str(file_cfg.get("wp_user", "")).strip()
+    )
+    wp_app_password = (
+        os.environ.get("WP_APP_PASSWORD", "").strip()
+        or str(file_cfg.get("wp_app_password", "")).strip()
+    )
+
+    if not wp_url:
+        raise ValueError(
+            f"No se encontró 'WP_URL' en el entorno ni 'wp_url' en {config_path}."
+        )
+    if not wp_url.startswith(("http://", "https://")):
+        raise ValueError(
+            "El valor de 'wp_url' debe comenzar con http:// o https://."
+        )
+
+    return {
+        "wp_url": wp_url.rstrip("/"),
+        "wp_user": wp_user,
+        "wp_app_password": wp_app_password,
+    }
+
+
+def _build_wp_headers(wp_user: str, wp_app_password: str) -> tuple[dict[str, str], list[str]]:
+    """Construye cabeceras de solo lectura con Basic Auth opcional."""
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": USER_AGENT,
+    }
+    secrets: list[str] = []
+    if wp_user and wp_app_password:
+        raw_credentials = f"{wp_user}:{wp_app_password}".encode("utf-8")
+        token = base64.b64encode(raw_credentials).decode("ascii")
+        headers["Authorization"] = f"Basic {token}"
+        secrets.extend([wp_app_password, token])
+    return headers, secrets
+
+
+def _sanitize_wp_error(text: str, secrets: list[str]) -> str:
+    """Elimina cualquier secreto posible, compacta espacios y recorta el mensaje."""
+    cleaned = text
+    for secret in secrets:
+        if secret:
+            cleaned = cleaned.replace(secret, "[REDACTADO]")
+    cleaned = " ".join(cleaned.split())
+    return cleaned[:400]
+
+
+# ---------------------------------------------------------------------------
+# Cliente REST API WordPress (estrictamente GET)
+# ---------------------------------------------------------------------------
+
+def fetch_wp_pages(
+    wp_url: str,
+    wp_user: str = "",
+    wp_app_password: str = "",
+    per_page: int = DEFAULT_PER_PAGE,
+    timeout: int = DEFAULT_TIMEOUT,
+) -> list[dict[str, Any]]:
+    """Descarga todas las páginas publicadas mediante peticiones GET."""
+    base_url = wp_url.rstrip("/")
+    headers, secrets = _build_wp_headers(wp_user, wp_app_password)
+
+    all_pages: list[dict[str, Any]] = []
+    page_num = 1
+    total_pages = 1
+
+    while page_num <= total_pages:
+        query = urllib.parse.urlencode(
+            {
+                "per_page": per_page,
+                "status": "publish",
+                "page": page_num,
+            }
+        )
+        endpoint = f"{base_url}/wp-json/wp/v2/pages?{query}"
+        request = urllib.request.Request(
+            url=endpoint,
+            headers=headers,
+            method="GET",
+        )
+
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                raw_body = response.read().decode("utf-8")
+                header_total = response.headers.get("X-WP-TotalPages")
+                if page_num == 1 and header_total:
+                    try:
+                        total_pages = max(1, int(header_total))
+                    except ValueError:
+                        total_pages = 1
+        except urllib.error.HTTPError as exc:
+            detail = _sanitize_wp_error(
+                exc.read().decode("utf-8", errors="replace"),
+                secrets,
+            )
+            raise RuntimeError(
+                f"Error HTTP {exc.code} al consultar WordPress (GET página {page_num}): {detail}"
+            ) from None
+        except urllib.error.URLError as exc:
+            reason = _sanitize_wp_error(str(exc.reason), secrets)
+            raise RuntimeError(
+                f"Error de red al consultar WordPress (GET página {page_num}): {reason}"
+            ) from None
+
+        batch = json.loads(raw_body)
+        if not isinstance(batch, list):
+            raise RuntimeError(
+                f"Respuesta inesperada de WordPress en página {page_num}: se esperaba una lista."
+            )
+
+        all_pages.extend(batch)
+        page_num += 1
+
+    return all_pages
+
+
+# ---------------------------------------------------------------------------
+# Parser y limpieza HTML para Elementor
+# ---------------------------------------------------------------------------
+
+def clean_text(raw_text: str) -> str:
+    """Decodifica entidades HTML y normaliza espacios en blanco."""
+    return " ".join(html.unescape(raw_text).split())
+
+
+class ElementorHTMLParser(HTMLParser):
+    """Extrae bloques editoriales (h1-h6, p, li y a.elementor-button) en orden."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.blocks: list[dict[str, str]] = []
+        self.stack: list[tuple[str, str, list[str]]] = []
+        self.skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in SKIP_TAGS:
+            self.skip_depth += 1
+            return
+        if self.skip_depth > 0:
+            return
+        if t == "br" and self.stack:
+            self.stack[-1][2].append(" ")
+            return
+
+        attr_map = dict(attrs)
+        classes = (attr_map.get("class") or "").split()
+        if t in HEADING_AND_TEXT_TAGS:
+            self.stack.append((t, t, []))
+        elif t == "a" and "elementor-button" in classes:
+            self.stack.append(("a", "boton_cta", []))
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in SKIP_TAGS:
+            self.skip_depth = max(0, self.skip_depth - 1)
+            return
+        if self.skip_depth > 0:
+            return
+
+        for idx in range(len(self.stack) - 1, -1, -1):
+            if self.stack[idx][0] == t:
+                _, tipo, buffer = self.stack.pop(idx)
+                text = clean_text("".join(buffer))
+                if text:
+                    self.blocks.append({"tipo": tipo, "texto": text})
+                break
+
+    def handle_data(self, data: str) -> None:
+        if self.skip_depth == 0 and self.stack:
+            self.stack[-1][2].append(data)
+
+
+def extract_blocks(rendered_html: str) -> list[dict[str, str]]:
+    """Extrae bloques limpios desde el HTML renderizado de WordPress/Elementor."""
+    parser = ElementorHTMLParser()
+    parser.feed(rendered_html or "")
+    parser.close()
+    return parser.blocks
+
+
+def clean_wp_pages(raw_pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Transforma la respuesta cruda de WordPress al esquema de paginas_limpias.json."""
+    cleaned: list[dict[str, Any]] = []
+    for raw_page in raw_pages:
+        if not isinstance(raw_page, dict):
+            continue
+        title_obj = raw_page.get("title") or {}
+        content_obj = raw_page.get("content") or {}
+        titulo = clean_text(str(title_obj.get("rendered", "")))
+        rendered_html = str(content_obj.get("rendered", ""))
+        bloques = extract_blocks(rendered_html)
+        cleaned.append(
+            {
+                "id": raw_page.get("id"),
+                "titulo": titulo,
+                "url": str(raw_page.get("link", "")).strip(),
+                "ultima_modificacion": raw_page.get("modified"),
+                "total_bloques": len(bloques),
+                "bloques": bloques,
+            }
+        )
+    return cleaned
+
+
+def save_clean_pages(pages: list[dict[str, Any]], output_path: Path) -> None:
+    """Guarda paginas_limpias.json en UTF-8 sin BOM."""
+    output_path.write_text(
+        json.dumps(pages, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+
+def sync_wp_pages(
+    config_path: Path,
+    output_path: Path,
+    timeout: int = DEFAULT_TIMEOUT,
+) -> list[dict[str, Any]]:
+    """Sincroniza y limpia las páginas publicadas desde WordPress (solo lectura GET)."""
+    cfg = load_wp_config(config_path)
+    raw_pages = fetch_wp_pages(
+        wp_url=cfg["wp_url"],
+        wp_user=cfg["wp_user"],
+        wp_app_password=cfg["wp_app_password"],
+        timeout=timeout,
+    )
+    cleaned_pages = clean_wp_pages(raw_pages)
+    save_clean_pages(cleaned_pages, output_path)
+    print(
+        f"Sincronización WordPress (GET) completada desde {cfg['wp_url']}: "
+        f"{len(cleaned_pages)} páginas guardadas en {output_path}"
+    )
+    return cleaned_pages

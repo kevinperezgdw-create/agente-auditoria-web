@@ -1,0 +1,23 @@
+# Credenciales y configuración local
+config.json
+.env
+.env.*
+
+# Datos y salidas específicos de cada sitio
+estado_monitoreo.json
+paginas_limpias.json
+resumen_ejecutivo_sitio.md
+reportes/
+abrir_visor.bat
+
+# Caché y entornos de Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Archivos temporales y de sistema
+.DS_Store
+Thumbs.db
+*.bak
+*.tmp

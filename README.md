@@ -1,0 +1,164 @@
+# Agente de Auditoría Editorial WordPress + Elementor
+
+Sistema automatizado y **de solo lectura (`GET`)** que descarga las páginas publicadas de un sitio WordPress construido con Elementor, extrae su contenido limpio, detecta únicamente páginas nuevas o modificadas y genera reportes editoriales y de SEO en Markdown usando Gemini y una guía de tono propia.
+
+> No se requieren conocimientos previos en agentes ni dependencias externas (`pip`): funciona con Python 3 estándar.
+
+```mermaid
+flowchart LR
+    WP["WordPress REST API\n(solo lectura GET)"] --> EXT["wp_extractor.py\n(Limpieza Elementor)"]
+    EXT --> CLEAN["paginas_limpias.json\n(UTF-8 sin BOM)"]
+    CLEAN --> INC["agente_auditor.py\n(--incremental)"]
+    STATE["estado_monitoreo.json\n(id + ultima_modificacion)"] <--> INC
+    TONE["guia_tono.md\n(Voz de marca)"] --> INC
+    INC --> GEM["Gemini API\n(x-goog-api-key)"]
+    GEM --> REP["reportes/<id>_<titulo>.md\n(3 secciones obligatorias)"]
+```
+
+---
+
+## 1. Arquitectura del proyecto
+
+| Archivo / Carpeta | Rol en el sistema |
+| :--- | :--- |
+| [wp_extractor.py](wp_extractor.py) | Conector **solo lectura (`GET`)** a `/wp-json/wp/v2/pages`. Maneja paginación (`X-WP-TotalPages`), Basic Auth opcional y limpieza HTML de Elementor (`h1`–`h6`, `p`, `li`, `a.elementor-button` como `boton_cta`). |
+| [agente_auditor.py](agente_auditor.py) | Orquestador principal CLI. Gestiona `--sync`, detección incremental contra `estado_monitoreo.json`, envío seguro a Gemini (`x-goog-api-key` con respaldo automático `ai_studio` → `vertex_express`), validación de 3 secciones y escritura UTF-8 sin BOM. |
+| [guia_tono.md](guia_tono.md) | **Fuente única de voz y estilo editorial.** Define personalidad, emisor/receptor, vocabulario clave, reglas de oro y prohibiciones. |
+| [estado_monitoreo.json](estado_monitoreo.json) | Memoria incremental del sistema (`id` y `ultima_modificacion`). Permite omitir páginas sin cambios y ahorrar cuota de API. |
+| [GEMINI.md](GEMINI.md) | Regla permanente del workspace (estándares de reportes, solo lectura en WordPress y protección de credenciales). |
+| [.agents/skills/monitoreo-editorial/SKILL.md](.agents/skills/monitoreo-editorial/SKILL.md) | Workflow repetible listo para ejecutarse en Antigravity (`/monitoreo-editorial`). |
+| [config.example.json](config.example.json) | Plantilla segura de configuración **sin credenciales reales** para clonar en nuevos sitios. |
+| [.gitignore](.gitignore) | Bloquea `config.json`, archivos `.env*`, cachés y temporales para evitar filtraciones en Git. |
+| `paginas_limpias.json` | Inventario normalizado generado automáticamente por `wp_extractor.py` (UTF-8 sin BOM). |
+| `reportes/` | Reportes individuales `<id>_<titulo>.md` con 3 secciones: Diagnóstico, Tabla comparativa y Ajustes SEO en Elementor. |
+| [resumen_ejecutivo_sitio.md](resumen_ejecutivo_sitio.md) | Consolidación priorizada de hallazgos de todo el sitio (Alta, Media y Baja/SEO). |
+| [visor_reportes.py](visor_reportes.py) | Servidor web local de solo lectura (`127.0.0.1`, librería estándar de Python) con lista blanca estricta para consultar los documentos y reportes. |
+| [visor/index.html](visor/index.html) | Interfaz web offline autocontenida (modo claro/oscuro, buscador, badges SEO y botón *"Copiar propuesta"*). |
+
+---
+
+## 2. Checklist para clonar el sistema en un sitio WordPress nuevo
+
+1. **Requisitos previos:**
+   - Python **3.10 o superior** instalado (`python --version`). No requiere `pip install`.
+   - Copiar esta carpeta del proyecto a un nuevo directorio (por ejemplo `Agente-MiSitio/`).
+2. **Crear Contraseña de Aplicación de solo lectura en WordPress:**
+   - En el panel de WordPress, crea un usuario dedicado con permisos mínimos de lectura (sin permisos de edición ni publicación).
+   - Entra a **Usuarios → Perfil → Contraseñas de aplicación**.
+   - Asigna un nombre descriptivo (ej. `AgenteEditorialSoloLectura`), genera la contraseña y guárdala en un lugar seguro.
+   - *(El script solo ejecuta peticiones HTTP `GET`; nunca modifica contenido en WordPress.)*
+3. **Obtener una API Key de Gemini:**
+   - Genera tu clave desde Google AI Studio o Google Cloud.
+   - Nunca la compartas ni la subas a repositorios Git.
+4. **Configurar credenciales locales (`config.json`):**
+   - Copia `config.example.json` como `config.json`:
+     ```powershell
+     Copy-Item config.example.json config.json
+     ```
+   - Completa los 4 campos en `config.json` usando tus valores reales (placeholder ilustrativo):
+     ```json
+     {
+       "gemini_api_key": "TU_GEMINI_API_KEY",
+       "wp_url": "https://tusitio.edu.co",
+       "wp_user": "usuario_solo_lectura",
+       "wp_app_password": "xxxx xxxx xxxx xxxx xxxx xxxx"
+     }
+     ```
+   - Verifica que `config.json` aparezca listado en `.gitignore`.
+5. **Adaptar la identidad editorial y reiniciar estado:**
+   - Edita `guia_tono.md` con la voz, vocabulario, lema y reglas del nuevo sitio.
+   - Si clonaste la carpeta con datos de otro sitio, elimina `estado_monitoreo.json`, `paginas_limpias.json` y los `.md` anteriores de `reportes/`.
+6. **Validar en seco y hacer una prueba piloto de 1 página:**
+   ```powershell
+   python agente_auditor.py --sync --incremental --dry-run
+   python agente_auditor.py --ids <ID_DE_PRUEBA>
+   ```
+   - Revisa que se cree `reportes/<ID>_<titulo>.md` en UTF-8 con las 3 secciones completas antes de lanzar la auditoría de todo el sitio.
+
+---
+
+## 3. Comandos de operación diaria
+
+| Objetivo | Comando |
+| :--- | :--- |
+| **Ver qué páginas son nuevas o cambiaron** (descarga `GET` desde WordPress, **0 consumo** de Gemini) | `python agente_auditor.py --sync --incremental --dry-run` |
+| **Sincronizar y auditar solo páginas nuevas o modificadas** | `python agente_auditor.py --sync --incremental` |
+| **Auditar o reauditar una página específica** | `python agente_auditor.py --ids 4739` |
+| **Auditar usando solo el `paginas_limpias.json` local** | `python agente_auditor.py --incremental` |
+| **Ajustar pausa o modelo** | `python agente_auditor.py --sync --incremental --delay 6 --model gemini-3.5-flash-lite` |
+| **Abrir visor web local de reportes** | `python visor_reportes.py` |
+
+### Variables de entorno soportadas (alternativa a `config.json`)
+Tanto `agente_auditor.py` como `wp_extractor.py` priorizan variables de entorno si están definidas:
+- `GEMINI_API_KEY`
+- `WP_URL`
+- `WP_USER`
+- `WP_APP_PASSWORD`
+
+### Visor web local de reportes
+Para revisar cómodamente todos los documentos maestros (`resumen_ejecutivo_sitio.md`, `guia_tono.md`, `README.md`) y los reportes individuales en el navegador sin dependencias externas ni CDN:
+
+```powershell
+python visor_reportes.py
+```
+
+Opciones disponibles:
+- `--port 8765` (elige un puerto específico en `127.0.0.1`; si se omite, busca automáticamente uno libre si `8765` está ocupado).
+- `--no-browser` (arranca el servidor sin abrir el navegador automáticamente).
+
+Características incluidas:
+- **Menú lateral izquierdo fijo** con buscador en vivo por nombre, ID o URL.
+- **Modo Claro y Modo Oscuro** persistente.
+- **Resaltado visual** tipo badge para `[Revisión manual]` y etiquetas SEO (`H1`, `H2`, `H3`, `BOTON_CTA`, `P`, `LI`).
+- **Botón "Copiar propuesta"** en cada fila de las tablas comparativas para pegar el texto limpio directamente en Elementor.
+- **Seguridad estricta:** solo escucha en `127.0.0.1`, opera únicamente en lectura (`GET`) y bloquea cualquier archivo fuera de la lista blanca (jamás expone `config.json`).
+
+---
+
+## 4. Programación periódica en Windows (Programador de Tareas)
+
+Para ejecutar el monitoreo incremental de forma automática (por ejemplo, todos los lunes a las 8:00 a. m.):
+
+1. Abre **Programador de tareas** (`taskschd.msc`) y selecciona **Crear tarea...**
+2. **Pestaña General:**
+   - Nombre: `Agente Editorial - Monitoreo Incremental`
+   - Marca *Ejecutar tanto si el usuario inició sesión como si no* (opcional) y evita permisos elevados innecesarios.
+3. **Pestaña Desencadenadores → Nuevo:**
+   - Selecciona **Semanalmente** (o **Diariamente**), elige día/hora y marca **Habilitado**.
+4. **Pestaña Acciones → Nuevo:**
+   - Acción: **Iniciar un programa**
+   - Programa/script: ruta completa a `python.exe` (puedes obtenerla con `where python`).
+   - Agregar argumentos: `agente_auditor.py --sync --incremental --delay 6`
+   - **Iniciar en (obligatorio):** ruta absoluta de la carpeta del proyecto (por ejemplo `C:\ruta\a\agente-auditoria-web`).
+   - *(Opcional para logs)* Usa `cmd.exe` con `/c python agente_auditor.py --sync --incremental --delay 6 >> logs\auditoria.log 2>&1` (sin imprimir credenciales).
+5. **Validación:** haz clic derecho sobre la tarea → **Ejecutar** y comprueba la actualización de `estado_monitoreo.json` y nuevos archivos en `reportes/`.
+
+---
+
+## 5. Arquitectura recomendada para migrar a Google Cloud
+
+El proyecto usa únicamente librería estándar de Python y ya acepta credenciales por variables de entorno, por lo que escalar a múltiples sitios en la nube requiere cambios mínimos:
+
+```mermaid
+flowchart LR
+    SCH["Cloud Scheduler\n(Cron semanal/diario)"] --> JOB["Cloud Run Jobs\n(Contenedor Python 3)"]
+    SM["Secret Manager\n(API Key y WP App Password)"] --> JOB
+    JOB <--> FS["Firestore\n(Estado multi-sitio)"]
+    JOB --> WP["WordPress Sites\n(GET /wp-json/wp/v2/pages)"]
+    JOB --> GEM["Gemini API / Vertex AI"]
+    JOB --> GCS["Cloud Storage\n(Reportes Markdown)"]
+```
+
+- **Cloud Run Jobs:** empaqueta `agente_auditor.py`, `wp_extractor.py` y `guia_tono.md` en una imagen `python:3.12-slim` (sin servidor encendido 24/7; solo pagas por los segundos de ejecución).
+- **Secret Manager:** almacena `GEMINI_API_KEY`, `WP_URL`, `WP_USER` y `WP_APP_PASSWORD` e inyéctalos como variables de entorno en el Job (ya compatibles sin modificar la lógica de autenticación).
+- **Firestore:** reemplaza `estado_monitoreo.json` usando documentos `sitios/{site_id}/paginas/{page_id}` para controlar `ultima_modificacion` de forma concurrente y multi-sitio.
+- **Cloud Storage (GCS):** almacena los reportes generados en `gs://<tu-bucket>/<site_id>/reportes/<id>_<titulo>.md` para historial y consulta compartida.
+- **Cloud Scheduler:** programa la ejecución automática semanal o diaria del Job de Cloud Run.
+
+---
+
+## 6. Seguridad y buenas prácticas
+
+- **Solo lectura en WordPress:** prohibido añadir peticiones `POST`, `PUT`, `PATCH` o `DELETE` contra sitios WordPress.
+- **Credenciales protegidas:** la API Key de Gemini se envía siempre en la cabecera HTTP `x-goog-api-key` (nunca en la URL) y los errores HTTP/red redactan automáticamente claves y contraseñas.
+- **No versionar secretos:** mantén siempre `config.json` y `.env*` fuera de Git.
