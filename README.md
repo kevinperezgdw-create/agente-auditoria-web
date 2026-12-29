@@ -22,7 +22,7 @@ flowchart LR
 | Archivo / Carpeta | Rol en el sistema |
 | :--- | :--- |
 | [wp_extractor.py](wp_extractor.py) | Conector **solo lectura (`GET`)** a `/wp-json/wp/v2/pages`. Maneja paginación (`X-WP-TotalPages`), Basic Auth opcional y limpieza HTML de Elementor (`h1`–`h6`, `p`, `li`, `a.elementor-button` como `boton_cta`). |
-| [agente_auditor.py](agente_auditor.py) | Orquestador principal CLI. Gestiona `--sync`, detección incremental contra `estado_monitoreo.json`, envío seguro a Gemini (`x-goog-api-key` con respaldo automático `ai_studio` → `vertex_express`), validación de 3 secciones y escritura UTF-8 sin BOM. |
+| [agente_auditor.py](agente_auditor.py) | Orquestador principal CLI. Gestiona `--sync`, detección incremental contra `estado_monitoreo.json`, envío seguro a Gemini (`x-goog-api-key` con respaldo automático `ai_studio` → `vertex_express` y reintentos con backoff ante HTTP `429`/`503`), validación de 3 secciones, generación automática de `resumen_ejecutivo_sitio.md` (`--summary` / `--no-summary`) y escritura UTF-8 sin BOM. |
 | [guia_tono.md](guia_tono.md) | **Fuente única de voz y estilo editorial.** Define personalidad, emisor/receptor, vocabulario clave, reglas de oro y prohibiciones. |
 | [estado_monitoreo.json](estado_monitoreo.json) | Memoria incremental del sistema (`id` y `ultima_modificacion`). Permite omitir páginas sin cambios y ahorrar cuota de API. |
 | [GEMINI.md](GEMINI.md) | Regla permanente del workspace (estándares de reportes, solo lectura en WordPress y protección de credenciales). |
@@ -96,10 +96,18 @@ Crea `sitios/mi-sitio/` copiando `config.example.json` → `config.json` y `guia
 | **Sincronizar y auditar solo páginas nuevas o modificadas** | `python agente_auditor.py --site mi-sitio --sync --incremental` |
 | **Auditar o reauditar una página específica** | `python agente_auditor.py --site mi-sitio --ids 4739` |
 | **Auditar usando solo el `paginas_limpias.json` local del sitio** | `python agente_auditor.py --site mi-sitio --incremental` |
+| **Simular consolidación del resumen ejecutivo** (`0` consumo de Gemini) | `python agente_auditor.py --site mi-sitio --summary --dry-run` |
+| **Generar solo `resumen_ejecutivo_sitio.md`** (desde `reportes/`, sin re-auditar) | `python agente_auditor.py --site mi-sitio --summary` |
+| **Auditar omitiendo la generación del resumen ejecutivo** | `python agente_auditor.py --site mi-sitio --sync --incremental --no-summary` |
 | **Ajustar pausa o modelo** | `python agente_auditor.py --site mi-sitio --sync --incremental --delay 6 --model gemini-3.5-flash-lite` |
 | **Abrir visor web local multi-sitio** | `python visor_reportes.py` |
 
 *(Si omites `--site mi-sitio`, los comandos operan directamente sobre los archivos en la raíz del proyecto.)*
+
+### Generación automática de `resumen_ejecutivo_sitio.md`
+- Al finalizar una auditoría normal (sin `--dry-run` ni `--no-summary`), `agente_auditor.py` consolida automáticamente `resumen_ejecutivo_sitio.md` (UTF-8 sin BOM) si se auditó/actualizó al menos 1 página **o** si aún no existe el resumen y hay reportes en `reportes/`.
+- Los enlaces de la matriz rápida se codifican como `[Ver reporte](reportes/archivo.md)` (incluyendo `%20` cuando hay espacios) para ser navegables directamente desde el visor web local.
+- Ante errores transitorios HTTP `429` o `503` de Gemini, el cliente aplica reintentos automáticos con backoff exponencial (respetando `Retry-After` si la API lo incluye).
 
 ### Variables de entorno soportadas (alternativa a `config.json`)
 Tanto `agente_auditor.py` como `wp_extractor.py` priorizan variables de entorno si están definidas:

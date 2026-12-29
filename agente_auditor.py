@@ -15,6 +15,7 @@ import shutil
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,12 +26,26 @@ from wp_extractor import resolve_site_dir, sync_wp_pages, validate_site_name
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_DELAY = 4.0
 DEFAULT_TIMEOUT = 120
+DEFAULT_SUMMARY_TIMEOUT = 180
+RETRYABLE_HTTP_CODES = (429, 503)
+DEFAULT_MAX_RETRIES = 3
+DEFAULT_BACKOFF_BASE = 3.0
 KEY_HEADER = "x-goog-api-key"
+
+REPORT_FILENAME_RE = re.compile(r"^(\d+)_(.+)$")
+MANUAL_REVIEW_RE = re.compile(r"revisi[oó]n\s+manual", re.IGNORECASE)
 
 SECTION_PATTERNS = (
     ("1. Diagnóstico general", re.compile(r"###\s*1\.\s*Diagn[oó]stico\b", re.IGNORECASE)),
     ("2. Tabla comparativa", re.compile(r"###\s*2\.\s*Tabla\s+comparativa\b", re.IGNORECASE)),
     ("3. Ajustes SEO en Elementor", re.compile(r"###\s*3\.\s*Ajustes\b", re.IGNORECASE)),
+)
+
+SUMMARY_SECTION_PATTERNS = (
+    ("Prioridad Alta", re.compile(r"Prioridad\s+Alta", re.IGNORECASE)),
+    ("Prioridad Media", re.compile(r"Prioridad\s+Media", re.IGNORECASE)),
+    ("Prioridad Baja / SEO", re.compile(r"Prioridad\s+Baja|SEO|Elementor", re.IGNORECASE)),
+    ("Revisión manual", re.compile(r"Revisi[oó]n\s+manual", re.IGNORECASE)),
 )
 
 
@@ -279,12 +294,28 @@ def _sanitize_error_detail(raw_text: str, api_key: str) -> str:
     return cleaned[:400]
 
 
+def _parse_retry_after(headers: Any, default_wait: float) -> float:
+    """Obtiene la espera recomendada desde Retry-After si es numérica y válida."""
+    if headers is not None:
+        raw = headers.get("Retry-After")
+        if raw is not None:
+            try:
+                value = float(str(raw).strip())
+                if value > 0:
+                    return min(value, 60.0)
+            except ValueError:
+                pass
+    return min(default_wait, 60.0)
+
+
 def call_gemini_api(
     prompt: str,
     api_key: str,
     model: str = DEFAULT_MODEL,
     timeout: int = DEFAULT_TIMEOUT,
     provider_mode: str = "auto",
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    backoff_base: float = DEFAULT_BACKOFF_BASE,
 ) -> tuple[str, str]:
     """Envía el prompt a Gemini API (AI Studio) o Vertex AI Express usando x-goog-api-key."""
     providers = resolve_providers(api_key, provider_mode)
@@ -305,55 +336,69 @@ def call_gemini_api(
     last_error: RuntimeError | None = None
     for idx, provider in enumerate(providers):
         endpoint = build_endpoint(provider, model)
-        request = urllib.request.Request(
-            url=endpoint,
-            data=body_bytes,
-            headers={
-                "Content-Type": "application/json; charset=utf-8",
-                KEY_HEADER: api_key,
-            },
-            method="POST",
-        )
 
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                raw_body = response.read().decode("utf-8")
-        except urllib.error.HTTPError as exc:
-            detail = _sanitize_error_detail(
-                exc.read().decode("utf-8", errors="replace"),
-                api_key,
-            )
-            last_error = RuntimeError(
-                f"Error HTTP {exc.code} desde {provider} ({endpoint}): {detail}"
-            )
-            if exc.code in (401, 403) and idx < len(providers) - 1:
-                continue
-            raise last_error from None
-        except urllib.error.URLError as exc:
-            reason = _sanitize_error_detail(str(exc.reason), api_key)
-            raise RuntimeError(
-                f"Error de red al consultar {provider}: {reason}"
-            ) from None
-
-        data = json.loads(raw_body)
-        candidates = data.get("candidates") or []
-        if not candidates:
-            raise RuntimeError(
-                f"La respuesta de {provider} no incluyó candidatos."
+        for attempt in range(max_retries + 1):
+            request = urllib.request.Request(
+                url=endpoint,
+                data=body_bytes,
+                headers={
+                    "Content-Type": "application/json; charset=utf-8",
+                    KEY_HEADER: api_key,
+                },
+                method="POST",
             )
 
-        parts = candidates[0].get("content", {}).get("parts", [])
-        text_chunks = [
-            p.get("text", "")
-            for p in parts
-            if isinstance(p, dict) and p.get("text") and not p.get("thought")
-        ]
-        text = "".join(text_chunks).strip()
-        if not text:
-            raise RuntimeError(
-                f"La respuesta de {provider} llegó sin contenido textual."
-            )
-        return text, provider
+            try:
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    raw_body = response.read().decode("utf-8")
+            except urllib.error.HTTPError as exc:
+                detail = _sanitize_error_detail(
+                    exc.read().decode("utf-8", errors="replace"),
+                    api_key,
+                )
+                last_error = RuntimeError(
+                    f"Error HTTP {exc.code} desde {provider} ({endpoint}): {detail}"
+                )
+                if exc.code in RETRYABLE_HTTP_CODES and attempt < max_retries:
+                    wait_s = _parse_retry_after(
+                        exc.headers,
+                        backoff_base * (2 ** attempt),
+                    )
+                    print(
+                        f"  HTTP {exc.code} desde {provider} "
+                        f"(intento {attempt + 1}/{max_retries + 1}). "
+                        f"Reintentando en {wait_s:.1f}s..."
+                    )
+                    time.sleep(wait_s)
+                    continue
+                if exc.code in (401, 403) and idx < len(providers) - 1:
+                    break
+                raise last_error from None
+            except urllib.error.URLError as exc:
+                reason = _sanitize_error_detail(str(exc.reason), api_key)
+                raise RuntimeError(
+                    f"Error de red al consultar {provider}: {reason}"
+                ) from None
+
+            data = json.loads(raw_body)
+            candidates = data.get("candidates") or []
+            if not candidates:
+                raise RuntimeError(
+                    f"La respuesta de {provider} no incluyó candidatos."
+                )
+
+            parts = candidates[0].get("content", {}).get("parts", [])
+            text_chunks = [
+                p.get("text", "")
+                for p in parts
+                if isinstance(p, dict) and p.get("text") and not p.get("thought")
+            ]
+            text = "".join(text_chunks).strip()
+            if not text:
+                raise RuntimeError(
+                    f"La respuesta de {provider} llegó sin contenido textual."
+                )
+            return text, provider
 
     raise last_error or RuntimeError("No fue posible consultar ningún proveedor.")
 
@@ -404,6 +449,237 @@ def format_relative_path(path: Path, base_dir: Path | None = None) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Consolidación automática de resumen_ejecutivo_sitio.md
+# ---------------------------------------------------------------------------
+
+def list_report_files(output_dir: Path) -> list[Path]:
+    """Devuelve la lista ordenada de archivos Markdown en el directorio de reportes."""
+    if not output_dir.is_dir():
+        return []
+    return sorted(output_dir.glob("*.md"))
+
+
+def collect_report_entries(
+    output_dir: Path,
+    state: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Recopila metadatos y contenido de los reportes individuales existentes."""
+    by_route: dict[str, dict[str, Any]] = {}
+    by_id: dict[str, dict[str, Any]] = {}
+    for page_id, info in state.get("paginas", {}).items():
+        if not isinstance(info, dict):
+            continue
+        by_id[str(page_id)] = info
+        archivo = str(info.get("archivo_reporte", "")).replace("\\", "/").lstrip("/")
+        if archivo:
+            by_route[archivo] = info
+
+    entries: list[dict[str, Any]] = []
+    for file_path in list_report_files(output_dir):
+        rel_route = f"reportes/{file_path.name}"
+        encoded_link = f"reportes/{urllib.parse.quote(file_path.name)}"
+        stem_match = REPORT_FILENAME_RE.match(file_path.stem)
+        parsed_id = int(stem_match.group(1)) if stem_match else None
+        parsed_title = stem_match.group(2).strip() if stem_match else file_path.stem
+
+        meta = (
+            by_route.get(rel_route)
+            or (by_id.get(str(parsed_id)) if parsed_id is not None else None)
+            or {}
+        )
+        contenido = file_path.read_text(encoding="utf-8-sig").strip()
+        entries.append(
+            {
+                "id": meta.get("id", parsed_id),
+                "titulo": meta.get("titulo") or parsed_title,
+                "url": meta.get("url", ""),
+                "ultima_modificacion": meta.get("ultima_modificacion"),
+                "ultima_auditoria": meta.get("ultima_auditoria"),
+                "modelo": meta.get("modelo", ""),
+                "archivo": file_path.name,
+                "ruta_relativa": rel_route,
+                "enlace_markdown": f"[Ver reporte]({encoded_link})",
+                "tiene_revision_manual": bool(MANUAL_REVIEW_RE.search(contenido)),
+                "contenido": contenido,
+            }
+        )
+
+    entries.sort(
+        key=lambda item: (item["id"] is None, item["id"] or 0, str(item["titulo"]).lower())
+    )
+    return entries
+
+
+def build_summary_prompt(
+    reports: list[dict[str, Any]],
+    tone_guide: str,
+    site_label: str,
+    model: str,
+) -> str:
+    """Construye el prompt ejecutivo para consolidar los reportes del sitio."""
+    today = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d")
+
+    inventory_lines: list[str] = []
+    report_sections: list[str] = []
+    for item in reports:
+        id_display = item["id"] if item["id"] is not None else "N/A"
+        manual_flag = "sí" if item["tiene_revision_manual"] else "no"
+        inventory_lines.append(
+            f"- ID {id_display} | Página: {item['titulo']} | URL: {item['url'] or 'N/D'} | "
+            f"Enlace exacto: {item['enlace_markdown']} | Incluye [Revisión manual]: {manual_flag}"
+        )
+        report_sections.append(
+            f"=== REPORTE ID {id_display}: {item['titulo']} ===\n"
+            f"URL: {item['url'] or 'N/D'}\n"
+            f"Enlace exacto: {item['enlace_markdown']}\n"
+            f"Última auditoría: {item.get('ultima_auditoria') or 'N/D'}\n\n"
+            f"{item['contenido']}"
+        )
+
+    inventory_block = "\n".join(inventory_lines)
+    reports_block = "\n\n".join(report_sections)
+    tone_block = tone_guide.strip() if tone_guide.strip() else "(No se encontró guia_tono.md)"
+
+    return f"""Eres un director editorial y especialista en SEO para WordPress y Elementor.
+Tu tarea es consolidar un Resumen Ejecutivo priorizado del sitio **{site_label}** a partir únicamente de los {len(reports)} reportes individuales adjuntos y la Guía de Tono.
+
+=== GUÍA DE TONO Y ESTILO (REFERENCIA) ===
+{tone_block}
+
+=== INVENTARIO EXACTO DE REPORTES Y ENLACES (USA ESTOS ENLACES LITERALES) ===
+{inventory_block}
+
+=== REGLAS ESTRICTAS ===
+- NO inventes hallazgos, páginas, cifras, URLs ni nombres propios que no estén en los reportes adjuntos.
+- Conserva y consolida TODOS los elementos marcados con `[Revisión manual]`.
+- En la matriz rápida de cobertura, incluye exactamente los {len(reports)} reportes usando el enlace Markdown literal proporcionado (`[Ver reporte](reportes/...)`), sin modificar la codificación `%20` ni los nombres de archivo, para que funcione la navegación interna del visor web.
+- Mantén un tono ejecutivo, claro, accionable y directo en español.
+
+=== FORMATO OBLIGATORIO DE SALIDA (en Markdown) ===
+# Resumen Ejecutivo de Auditoría Editorial — {site_label}
+
+Consolidación priorizada de los **{len(reports)} reportes individuales** del sitio (referencia de voz: [guia_tono.md](guia_tono.md)).
+
+## 1. Cobertura e indicadores generales
+- **Páginas incluidas en este resumen:** **{len(reports)}**
+- **Fecha de consolidación:** {today}
+- **Modelo utilizado:** `{model}`
+- **Integridad:** auditoría de solo lectura (`GET`) en WordPress sin modificar `guia_tono.md`.
+
+### Matriz rápida de cobertura
+| ID | Página | Reporte | Prioridad máxima | Hallazgo principal |
+| :--- | :--- | :--- | :--- | :--- |
+(Una fila por cada uno de los {len(reports)} reportes, usando exactamente `[Ver reporte](reportes/...)` en la columna `Reporte`.)
+
+## 2. Prioridad Alta — Acción inmediata
+Agrupa hallazgos críticos detectados en los reportes (bloques duplicados o texto placeholder, spam o contenido inyectado, fechas anacrónicas, contradicciones y errores ortográficos visibles). Si alguna subcategoría no aplica, indícalo brevemente sin inventar errores.
+
+## 3. Prioridad Media — Coherencia editorial y conversión
+Agrupa mejoras de consistencia de tratamiento (`tú`/`usted`/`vos`) según `guia_tono.md`, voz de marca, claridad/escaneabilidad y botones CTA.
+
+## 4. Prioridad Baja / Estructural — SEO y jerarquía en Elementor
+Resume patrones transversales de `H1`/`H2`/`H3`/`P` detectados e incluye un checklist reutilizable de Elementor.
+
+## 5. Consolidado de `[Revisión manual]` y orden recomendado de corrección
+Lista consolidada de todos los puntos marcados como `[Revisión manual]` (agrupados por página/tema) y un orden práctico de corrección por fases o sprints.
+
+=== REPORTES INDIVIDUALES ===
+{reports_block}
+"""
+
+
+def validate_summary_markdown(text: str) -> list[str]:
+    """Valida estructura mínima del resumen ejecutivo y ausencia de caracteres rotos."""
+    issues: list[str] = []
+    if not text.strip():
+        issues.append("El resumen ejecutivo está vacío.")
+        return issues
+    if "\ufffd" in text:
+        issues.append("Contiene carácter de reemplazo Unicode (\\ufffd).")
+    for label, pattern in SUMMARY_SECTION_PATTERNS:
+        if not pattern.search(text):
+            issues.append(f"Falta la sección obligatoria: {label}.")
+    return issues
+
+
+def save_summary(summary_file: Path, markdown_text: str) -> Path:
+    """Guarda resumen_ejecutivo_sitio.md en UTF-8 sin BOM."""
+    summary_file.parent.mkdir(parents=True, exist_ok=True)
+    summary_file.write_text(
+        markdown_text.rstrip() + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return summary_file
+
+
+def generate_executive_summary(
+    output_dir: Path,
+    summary_file: Path,
+    tone_file: Path,
+    state_file: Path,
+    config_file: Path,
+    model: str = DEFAULT_MODEL,
+    provider_mode: str = "auto",
+    dry_run: bool = False,
+    site_name: str | None = None,
+    timeout: int = DEFAULT_SUMMARY_TIMEOUT,
+) -> int:
+    """Consolida los reportes existentes en resumen_ejecutivo_sitio.md usando Gemini."""
+    state = load_monitoring_state(state_file)
+    reports = collect_report_entries(output_dir, state)
+    if not reports:
+        print(
+            f"No se encontraron reportes Markdown en {output_dir}; "
+            "no se generó resumen ejecutivo."
+        )
+        return 0
+
+    if dry_run:
+        print(
+            f"Resumen ejecutivo (--dry-run): se consolidarían {len(reports)} "
+            f"reporte(s) desde {output_dir} en {summary_file}. "
+            "No se llamó a la API ni se modificaron archivos."
+        )
+        return 0
+
+    if tone_file.is_file():
+        tone_guide = load_tone_guide(tone_file)
+    else:
+        print(f"ADVERTENCIA: No se encontró {tone_file}; se consolidará sin guía de tono.")
+        tone_guide = ""
+
+    site_label = site_name.strip() if site_name and site_name.strip() else Path.cwd().name
+    api_key = load_api_key(config_file)
+    providers = resolve_providers(api_key, provider_mode)
+    print(
+        f"Generando resumen ejecutivo de {len(reports)} reporte(s) -> {summary_file} "
+        f"(proveedores: {' -> '.join(providers)} | modelo: {model})..."
+    )
+
+    prompt = build_summary_prompt(reports, tone_guide, site_label, model)
+    summary_text, used_provider = call_gemini_api(
+        prompt=prompt,
+        api_key=api_key,
+        model=model,
+        timeout=max(timeout, DEFAULT_TIMEOUT),
+        provider_mode=provider_mode,
+    )
+    issues = validate_summary_markdown(summary_text)
+    saved_path = save_summary(summary_file, summary_text)
+
+    if issues:
+        print(
+            f"  ADVERTENCIA -> Resumen guardado en {saved_path}, "
+            f"pero falló la validación: {'; '.join(issues)}"
+        )
+        return 1
+
+    print(f"  OK ({used_provider}) -> Resumen ejecutivo guardado en {saved_path}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # Orquestador principal y CLI
 # ---------------------------------------------------------------------------
 
@@ -421,14 +697,49 @@ def run_audit(
     provider_mode: str = "auto",
     sync: bool = False,
     base_dir: Path | None = None,
+    summary_file: Path | None = None,
+    no_summary: bool = False,
+    site_name: str | None = None,
 ) -> int:
     """Ejecuta la selección y auditoría editorial según el modo solicitado."""
+    resolved_base = base_dir if base_dir is not None else Path(".")
+    resolved_summary = (
+        summary_file
+        if summary_file is not None
+        else resolved_base / "resumen_ejecutivo_sitio.md"
+    )
+
     pages = load_pages(pages_file, sync=sync, config_path=config_file)
     state = load_monitoring_state(state_file)
     selected = select_pages(pages, state, ids=ids, incremental=incremental)
 
     if not selected:
         print("No hay páginas pendientes para auditar.")
+        if not no_summary and not resolved_summary.exists():
+            existing_reports = list_report_files(output_dir)
+            if existing_reports:
+                if dry_run:
+                    print(
+                        f"Resumen ejecutivo (--dry-run): {resolved_summary} aún no existe; "
+                        f"en ejecución real se consolidarían {len(existing_reports)} reporte(s) "
+                        f"desde {output_dir}."
+                    )
+                    return 0
+                try:
+                    return generate_executive_summary(
+                        output_dir=output_dir,
+                        summary_file=resolved_summary,
+                        tone_file=tone_file,
+                        state_file=state_file,
+                        config_file=config_file,
+                        model=model,
+                        provider_mode=provider_mode,
+                        dry_run=False,
+                        site_name=site_name,
+                    )
+                except Exception as exc:  # noqa: BLE001 - reporta error limpio sin exponer clave
+                    print(f"ERROR al generar resumen ejecutivo: {exc}")
+                    return 1
         return 0
 
     print(f"Páginas seleccionadas: {len(selected)} (total en inventario: {len(pages)})")
@@ -440,6 +751,13 @@ def run_audit(
 
     if dry_run:
         print("Modo --dry-run activo: no se llamó a la API ni se modificaron archivos.")
+        if not no_summary:
+            existing_count = len(list_report_files(output_dir))
+            print(
+                f"Resumen ejecutivo (--dry-run): al finalizar en ejecución real se "
+                f"consolidaría {resolved_summary} (reportes actuales en disco: "
+                f"{existing_count}; páginas seleccionadas: {len(selected)})."
+            )
         return 0
 
     guia_tono = load_tone_guide(tone_file)
@@ -498,7 +816,30 @@ def run_audit(
         f"\nProceso finalizado. Exitosas: {updated_count} | "
         f"Con error/advertencia: {failures}."
     )
-    return 1 if failures else 0
+
+    summary_rc = 0
+    should_summarize = not no_summary and (
+        updated_count > 0
+        or (not resolved_summary.exists() and bool(list_report_files(output_dir)))
+    )
+    if should_summarize:
+        try:
+            summary_rc = generate_executive_summary(
+                output_dir=output_dir,
+                summary_file=resolved_summary,
+                tone_file=tone_file,
+                state_file=state_file,
+                config_file=config_file,
+                model=model,
+                provider_mode=provider_mode,
+                dry_run=False,
+                site_name=site_name,
+            )
+        except Exception as exc:  # noqa: BLE001 - reporta error limpio sin exponer clave
+            summary_rc = 1
+            print(f"ERROR al generar resumen ejecutivo: {exc}")
+
+    return 1 if (failures or summary_rc != 0) else 0
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -578,18 +919,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Ruta del archivo de configuración local (no versionado).",
     )
+    summary_group = parser.add_mutually_exclusive_group()
+    summary_group.add_argument(
+        "--summary",
+        action="store_true",
+        help="Genera únicamente resumen_ejecutivo_sitio.md a partir de reportes/ sin re-auditar páginas.",
+    )
+    summary_group.add_argument(
+        "--no-summary",
+        action="store_true",
+        help="Omite la generación automática de resumen_ejecutivo_sitio.md al finalizar la auditoría.",
+    )
     parser.add_argument(
         "--output-dir",
         type=Path,
         default=None,
         help="Directorio donde se guardan los reportes Markdown.",
     )
+    parser.add_argument(
+        "--summary-file",
+        type=Path,
+        default=None,
+        help="Ruta de salida para resumen_ejecutivo_sitio.md.",
+    )
     return parser.parse_args(argv)
 
 
 def resolve_audit_paths(
     args: argparse.Namespace,
-) -> tuple[Path, Path, Path, Path, Path, Path]:
+) -> tuple[Path, Path, Path, Path, Path, Path, Path]:
     """Resuelve rutas de trabajo según --site o la raíz del proyecto."""
     base_dir = resolve_site_dir(args.site)
     pages_file = args.pages_file if args.pages_file is not None else base_dir / "paginas_limpias.json"
@@ -597,7 +955,12 @@ def resolve_audit_paths(
     state_file = args.state_file if args.state_file is not None else base_dir / "estado_monitoreo.json"
     config_file = args.config_file if args.config_file is not None else base_dir / "config.json"
     output_dir = args.output_dir if args.output_dir is not None else base_dir / "reportes"
-    return base_dir, pages_file, tone_file, state_file, config_file, output_dir
+    summary_file = (
+        args.summary_file
+        if args.summary_file is not None
+        else base_dir / "resumen_ejecutivo_sitio.md"
+    )
+    return base_dir, pages_file, tone_file, state_file, config_file, output_dir, summary_file
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -613,9 +976,29 @@ def main(argv: list[str] | None = None) -> int:
         if args.init_site:
             return init_site(args.init_site)
 
-        base_dir, pages_file, tone_file, state_file, config_file, output_dir = (
-            resolve_audit_paths(args)
-        )
+        (
+            base_dir,
+            pages_file,
+            tone_file,
+            state_file,
+            config_file,
+            output_dir,
+            summary_file,
+        ) = resolve_audit_paths(args)
+
+        if args.summary:
+            return generate_executive_summary(
+                output_dir=output_dir,
+                summary_file=summary_file,
+                tone_file=tone_file,
+                state_file=state_file,
+                config_file=config_file,
+                model=args.model,
+                provider_mode=args.provider,
+                dry_run=args.dry_run,
+                site_name=args.site,
+            )
+
         return run_audit(
             pages_file=pages_file,
             tone_file=tone_file,
@@ -630,6 +1013,9 @@ def main(argv: list[str] | None = None) -> int:
             provider_mode=args.provider,
             sync=args.sync,
             base_dir=base_dir,
+            summary_file=summary_file,
+            no_summary=args.no_summary,
+            site_name=args.site,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"ERROR fatal: {exc}", file=sys.stderr)
