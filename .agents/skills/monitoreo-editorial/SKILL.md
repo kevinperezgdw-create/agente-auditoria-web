@@ -12,19 +12,23 @@ Procedimiento estándar para detectar y auditar únicamente páginas nuevas o mo
 
 ## 1. Prerrequisitos
 Verificar sin exponer valores secretos:
-- Existen `guia_tono.md` y credenciales válidas en variables de entorno (`GEMINI_API_KEY`, `WP_URL`, `WP_USER`, `WP_APP_PASSWORD`) o en `config.json` (nunca imprimir su contenido).
-- Para replicar en otro sitio WordPress, copiar `config.example.json` a `config.json` y completar los valores reales (manteniendo `config.json` fuera de Git).
-- `config.json` está listado en `.gitignore`.
-- Si se ejecuta sin `--sync`, debe existir `paginas_limpias.json` en la raíz del workspace.
+- Para gestionar varios sitios desde una misma instalación, crear cada espacio con:
+  ```powershell
+  python agente_auditor.py --init-site <nombre>
+  ```
+  Esto crea `sitios/<nombre>/` copiando `config.example.json` → `config.json` y `guia_tono.md` (sin sobrescribir archivos existentes).
+- Existen `guia_tono.md` y credenciales válidas en variables de entorno (`GEMINI_API_KEY`, `WP_URL`, `WP_USER`, `WP_APP_PASSWORD`) —que siempre tienen prioridad para despliegues en nube— o en `sitios/<nombre>/config.json` (o `config.json` en raíz si no se usa `--site`). Nunca imprimir su contenido.
+- `sitios/` y `config.json` están listados en `.gitignore`.
+- Si se ejecuta sin `--sync`, debe existir `sitios/<nombre>/paginas_limpias.json` (o `paginas_limpias.json` en raíz).
 
 ## 2. Sincronización y detección incremental (simulación en seco)
 Descargar cambios desde WordPress en modo **solo lectura (`GET`)**, actualizar `paginas_limpias.json` en UTF-8 sin BOM y comparar `id` y `ultima_modificacion` contra `estado_monitoreo.json` sin consumir cuota de Gemini:
 
 ```powershell
-python agente_auditor.py --sync --incremental --dry-run
+python agente_auditor.py --site <nombre> --sync --incremental --dry-run
 ```
 
-*(Para simular usando únicamente el `paginas_limpias.json` local, omitir `--sync`.)*
+*(Para sincronizar solo páginas sin auditar, puede usarse `python wp_extractor.py --site <nombre>`. Para operar sobre la raíz del proyecto, omitir `--site <nombre>`. Para simular usando únicamente el JSON local, omitir `--sync`.)*
 
 Confirmar la lista de páginas clasificadas como:
 - `nueva`: su `id` no existe en `estado_monitoreo.json`.
@@ -35,16 +39,17 @@ Las páginas sin cambios se omiten automáticamente.
 ## 3. Ejecución de auditoría
 - **Flujo incremental estándar con sincronización desde WordPress** (solo páginas nuevas o modificadas):
   ```powershell
-  python agente_auditor.py --sync --incremental
+  python agente_auditor.py --site <nombre> --sync --incremental
   ```
 - **Flujo incremental local** (sin descargar nuevamente desde WordPress):
   ```powershell
-  python agente_auditor.py --incremental
+  python agente_auditor.py --site <nombre> --incremental
   ```
 - **Ejecución focalizada por ID(s)** (pruebas piloto o reauditoría puntual):
   ```powershell
-  python agente_auditor.py --ids 4739
+  python agente_auditor.py --site <nombre> --ids 4739
   ```
+*(Omitir `--site <nombre>` para operar sobre los archivos en la raíz del proyecto.)*
 
 Opciones útiles:
 - `--model gemini-3.5-flash-lite` (modelo por defecto).
@@ -84,4 +89,4 @@ El archivo se almacena en UTF-8 sin BOM con la estructura:
 El módulo `wp_extractor.py` está integrado con `load_pages` en `agente_auditor.py` usando únicamente librería estándar de Python:
 - Ejecuta peticiones estrictamente de **solo lectura (`GET`)** contra `/wp-json/wp/v2/pages?per_page=100&status=publish`, manejando paginación con `X-WP-TotalPages`.
 - Extrae encabezados (`h1`-`h6`), párrafos (`p`), listas (`li`) y botones CTA de Elementor (`a.elementor-button` como `boton_cta`), decodificando entidades HTML y guardando `paginas_limpias.json` en UTF-8 sin BOM.
-- Para replicar en otro sitio: crear un nuevo `config.json` a partir de `config.example.json`, ajustar `guia_tono.md` a la marca y ejecutar `python agente_auditor.py --sync --incremental --dry-run`.
+- Para agregar un nuevo sitio: ejecutar `python agente_auditor.py --init-site <nombre>`, completar `sitios/<nombre>/config.json` (o variables de entorno), personalizar `sitios/<nombre>/guia_tono.md` y ejecutar `python agente_auditor.py --site <nombre> --sync --incremental --dry-run`.

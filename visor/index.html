@@ -158,6 +158,39 @@
       border-color: var(--accent);
     }
 
+    .site-picker {
+      margin-bottom: 10px;
+    }
+
+    .site-label {
+      display: block;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      margin-bottom: 5px;
+    }
+
+    .site-select {
+      width: 100%;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 600;
+      outline: none;
+      cursor: pointer;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .site-select:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+
     .search-box {
       position: relative;
     }
@@ -679,6 +712,10 @@
             <button class="icon-btn" id="themeBtn" title="Cambiar tema claro/oscuro" aria-label="Cambiar tema">◐</button>
           </div>
         </div>
+        <div class="site-picker">
+          <label class="site-label" for="siteSelect">Sitio activo</label>
+          <select id="siteSelect" class="site-select" aria-label="Seleccionar sitio"></select>
+        </div>
         <div class="search-box">
           <input
             type="text"
@@ -718,6 +755,8 @@
   <script>
     (() => {
       const state = {
+        sites: [],
+        activeSite: "",
         index: { maestros: [], reportes: [], ultima_ejecucion: null },
         activeRuta: null,
         query: "",
@@ -728,6 +767,7 @@
         backdrop: document.getElementById("backdrop"),
         menuToggle: document.getElementById("menuToggle"),
         sidebarNav: document.getElementById("sidebarNav"),
+        siteSelect: document.getElementById("siteSelect"),
         searchInput: document.getElementById("searchInput"),
         searchClear: document.getElementById("searchClear"),
         refreshBtn: document.getElementById("refreshBtn"),
@@ -1161,10 +1201,69 @@
       }
 
       // ------------------------------------------------------------------
-      // Carga de índice y documentos
+      // Carga de sitios, índice y documentos
       // ------------------------------------------------------------------
+      const SITE_STORAGE_KEY = "auditoria_web_visor_site";
+
+      function parseHash() {
+        const raw = (window.location.hash || "").replace(/^#/, "");
+        const params = new URLSearchParams(raw);
+        return {
+          sitio: params.has("sitio") ? params.get("sitio") : null,
+          ruta: params.get("ruta") || null,
+        };
+      }
+
+      function updateHash(sitio, ruta) {
+        const params = new URLSearchParams();
+        if (sitio) params.set("sitio", sitio);
+        if (ruta) params.set("ruta", ruta);
+        window.location.hash = params.toString();
+      }
+
+      function renderSiteSelect() {
+        el.siteSelect.innerHTML = "";
+        state.sites.forEach((site) => {
+          const opt = document.createElement("option");
+          opt.value = site.id;
+          const repLabel = site.total_reportes === 1 ? "1 reporte" : `${site.total_reportes} reportes`;
+          opt.textContent = `${site.label} (${repLabel})`;
+          el.siteSelect.appendChild(opt);
+        });
+        el.siteSelect.value = state.activeSite;
+        el.siteSelect.disabled = state.sites.length === 0;
+      }
+
+      async function fetchSites(preferredSite = null) {
+        const res = await fetch("/api/sitios", { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status} al cargar sitios.`);
+        const data = await res.json();
+        state.sites = Array.isArray(data.sitios) ? data.sitios : [];
+        const validIds = new Set(state.sites.map((s) => s.id));
+
+        let savedSite = null;
+        try { savedSite = localStorage.getItem(SITE_STORAGE_KEY); } catch (_) {}
+
+        if (preferredSite !== null && validIds.has(preferredSite)) {
+          state.activeSite = preferredSite;
+        } else if (savedSite !== null && validIds.has(savedSite)) {
+          state.activeSite = savedSite;
+        } else if (data.sitio_por_defecto !== undefined && validIds.has(data.sitio_por_defecto)) {
+          state.activeSite = data.sitio_por_defecto;
+        } else {
+          state.activeSite = state.sites[0] ? state.sites[0].id : "";
+        }
+
+        try { localStorage.setItem(SITE_STORAGE_KEY, state.activeSite); } catch (_) {}
+        renderSiteSelect();
+      }
+
       async function fetchIndex() {
-        const res = await fetch("/api/indice", { cache: "no-store" });
+        const qs = new URLSearchParams();
+        if (state.activeSite) qs.set("sitio", state.activeSite);
+        const query = qs.toString();
+        const url = query ? `/api/indice?${query}` : "/api/indice";
+        const res = await fetch(url, { cache: "no-store" });
         if (!res.ok) throw new Error(`HTTP ${res.status} al cargar índice.`);
         state.index = await res.json();
         renderSidebar();
@@ -1207,13 +1306,15 @@
         el.docBody.innerHTML = `<div class="state-msg">Cargando documento...</div>`;
 
         try {
-          const res = await fetch(`/api/documento?ruta=${encodeURIComponent(ruta)}`, { cache: "no-store" });
+          const qs = new URLSearchParams({ ruta });
+          if (state.activeSite) qs.set("sitio", state.activeSite);
+          const res = await fetch(`/api/documento?${qs.toString()}`, { cache: "no-store" });
           if (!res.ok) {
             const err = await res.json().catch(() => ({}));
             throw new Error(err.error || `HTTP ${res.status}`);
           }
           const doc = await res.json();
-          window.location.hash = `ruta=${encodeURIComponent(doc.ruta)}`;
+          updateHash(state.activeSite, doc.ruta);
           renderDocHeader(doc);
 
           if (doc.ruta.endsWith(".json")) {
@@ -1269,17 +1370,33 @@
         el.backdrop.classList.remove("open");
       }
 
-      function getInitialRuta() {
-        const hash = window.location.hash || "";
-        const m = hash.match(/ruta=([^&]+)/);
-        if (m) {
-          try { return decodeURIComponent(m[1]); } catch (_) {}
-        }
+      function getInitialRuta(preferredRuta = null) {
+        if (preferredRuta) return preferredRuta;
         const firstMaster = (state.index.maestros || []).find((d) => d.existe);
         if (firstMaster) return firstMaster.ruta;
         const firstRep = (state.index.reportes || [])[0];
         return firstRep ? firstRep.ruta : null;
       }
+
+      el.siteSelect.addEventListener("change", async () => {
+        state.activeSite = el.siteSelect.value;
+        state.activeRuta = null;
+        try { localStorage.setItem(SITE_STORAGE_KEY, state.activeSite); } catch (_) {}
+        el.docHeader.style.display = "none";
+        el.docBody.innerHTML = `<div class="state-msg">Cargando sitio...</div>`;
+        try {
+          await fetchIndex();
+          const initialRuta = getInitialRuta();
+          if (initialRuta) {
+            await loadDocument(initialRuta);
+          } else {
+            updateHash(state.activeSite, null);
+            el.docBody.innerHTML = `<div class="state-msg">No se encontraron documentos disponibles para este sitio.</div>`;
+          }
+        } catch (err) {
+          el.docBody.innerHTML = `<div class="state-msg">Error al cambiar de sitio: ${escapeHtml(err.message)}</div>`;
+        }
+      });
 
       el.searchInput.addEventListener("input", () => {
         state.query = el.searchInput.value;
@@ -1297,8 +1414,15 @@
 
       el.refreshBtn.addEventListener("click", async () => {
         try {
+          await fetchSites(state.activeSite);
           await fetchIndex();
-          if (state.activeRuta) await loadDocument(state.activeRuta);
+          const targetRuta = state.activeRuta || getInitialRuta();
+          if (targetRuta) {
+            await loadDocument(targetRuta);
+          } else {
+            el.docHeader.style.display = "none";
+            el.docBody.innerHTML = `<div class="state-msg">No se encontraron documentos disponibles para este sitio.</div>`;
+          }
         } catch (err) {
           el.docBody.innerHTML = `<div class="state-msg">Error recargando índice: ${escapeHtml(err.message)}</div>`;
         }
@@ -1311,9 +1435,11 @@
 
       async function boot() {
         initTheme();
+        const initialHash = parseHash();
         try {
+          await fetchSites(initialHash.sitio);
           await fetchIndex();
-          const initialRuta = getInitialRuta();
+          const initialRuta = getInitialRuta(initialHash.ruta);
           if (initialRuta) {
             await loadDocument(initialRuta);
           } else {

@@ -42,14 +42,101 @@ MASTER_DOCS = (
     },
 )
 
+SITES_DIR_NAME = "sitios"
+SITE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+SHARED_ROOT_DOCS = {"README.md"}
 ALLOWED_ROOT_FILES = {doc["ruta"] for doc in MASTER_DOCS} | {"estado_monitoreo.json"}
 REPORT_FILENAME_RE = re.compile(r"^(\d+)_(.+)$")
 MANUAL_REVIEW_RE = re.compile(r"revisi[oó]n\s+manual", re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
-# Seguridad y lista blanca estricta
+# Seguridad y lista blanca estricta (soporte multi-sitio)
 # ---------------------------------------------------------------------------
+
+def validate_site_id(raw_site: str | None) -> str | None:
+    """Valida el identificador de sitio. None o vacío representa la raíz."""
+    if raw_site is None:
+        return None
+    decoded = urllib.parse.unquote(str(raw_site)).strip()
+    if not decoded or decoded == "__root__":
+        return None
+    if not SITE_NAME_RE.fullmatch(decoded):
+        raise PermissionError("Sitio no permitido.")
+    return decoded
+
+
+def resolve_site_root(root_dir: Path, raw_site: str | None) -> tuple[Path, str | None]:
+    """Resuelve de forma segura la carpeta del sitio y bloquea escapes de ruta."""
+    root_resolved = root_dir.resolve()
+    site_id = validate_site_id(raw_site)
+    if site_id is None:
+        return root_resolved, None
+
+    sites_parent = (root_resolved / SITES_DIR_NAME).resolve()
+    if sites_parent.parent != root_resolved or not sites_parent.is_dir():
+        raise FileNotFoundError("Sitio no encontrado.")
+
+    candidate = (sites_parent / site_id).resolve()
+    if candidate.parent != sites_parent:
+        raise PermissionError("Sitio no permitido.")
+    if not candidate.is_dir():
+        raise FileNotFoundError("Sitio no encontrado.")
+    return candidate, site_id
+
+
+def _count_reports(site_root: Path) -> int:
+    reportes_dir = site_root / "reportes"
+    if not reportes_dir.is_dir():
+        return 0
+    return sum(1 for _ in reportes_dir.glob("*.md"))
+
+
+def _has_root_site_data(root_dir: Path) -> bool:
+    if (root_dir / "resumen_ejecutivo_sitio.md").is_file():
+        return True
+    if (root_dir / "estado_monitoreo.json").is_file():
+        return True
+    return _count_reports(root_dir) > 0
+
+
+def discover_sites(root_dir: Path) -> dict[str, Any]:
+    """Detecta los sitios disponibles en sitios/ y la raíz si corresponde."""
+    root_resolved = root_dir.resolve()
+    sitios_list: list[dict[str, Any]] = []
+
+    sites_parent = root_resolved / SITES_DIR_NAME
+    if sites_parent.is_dir():
+        for entry in sorted(sites_parent.iterdir(), key=lambda p: p.name.lower()):
+            if not entry.is_dir() or not SITE_NAME_RE.fullmatch(entry.name):
+                continue
+            resolved_entry = entry.resolve()
+            if resolved_entry.parent != sites_parent.resolve():
+                continue
+            sitios_list.append(
+                {
+                    "id": entry.name,
+                    "label": entry.name,
+                    "ruta_base": f"{SITES_DIR_NAME}/{entry.name}",
+                    "total_reportes": _count_reports(resolved_entry),
+                }
+            )
+
+    if not sitios_list or _has_root_site_data(root_resolved):
+        sitios_list.append(
+            {
+                "id": "",
+                "label": "Raíz del proyecto",
+                "ruta_base": ".",
+                "total_reportes": _count_reports(root_resolved),
+            }
+        )
+
+    return {
+        "sitios": sitios_list,
+        "sitio_por_defecto": sitios_list[0]["id"],
+    }
+
 
 def normalize_relative_path(raw_ruta: str) -> str:
     """Normaliza una ruta relativa y bloquea patrones peligrosos."""
@@ -68,14 +155,27 @@ def normalize_relative_path(raw_ruta: str) -> str:
     return normalized
 
 
-def resolve_allowed_file(root_dir: Path, raw_ruta: str) -> tuple[Path, str]:
+def resolve_allowed_file(
+    root_dir: Path,
+    raw_ruta: str,
+    raw_site: str | None = None,
+) -> tuple[Path, str]:
     """Valida que la ruta pertenezca a la lista blanca y devuelve (Path, ruta_normalizada)."""
     root_resolved = root_dir.resolve()
+    site_root, _ = resolve_site_root(root_resolved, raw_site)
     normalized = normalize_relative_path(raw_ruta)
 
-    if normalized in ALLOWED_ROOT_FILES:
+    if normalized in SHARED_ROOT_DOCS:
         candidate = (root_resolved / normalized).resolve()
         if candidate.parent != root_resolved:
+            raise PermissionError("Acceso denegado.")
+        if not candidate.is_file():
+            raise FileNotFoundError("Documento no encontrado.")
+        return candidate, normalized
+
+    if normalized in ALLOWED_ROOT_FILES:
+        candidate = (site_root / normalized).resolve()
+        if candidate.parent != site_root:
             raise PermissionError("Acceso denegado.")
         if not candidate.is_file():
             raise FileNotFoundError("Documento no encontrado.")
@@ -85,7 +185,9 @@ def resolve_allowed_file(root_dir: Path, raw_ruta: str) -> tuple[Path, str]:
         rel_parts = normalized.split("/")
         if len(rel_parts) != 2 or not rel_parts[1].lower().endswith(".md"):
             raise PermissionError("Acceso denegado.")
-        reportes_dir = (root_resolved / "reportes").resolve()
+        reportes_dir = (site_root / "reportes").resolve()
+        if reportes_dir.parent != site_root:
+            raise PermissionError("Acceso denegado.")
         candidate = (reportes_dir / rel_parts[1]).resolve()
         if candidate.parent != reportes_dir:
             raise PermissionError("Acceso denegado.")
@@ -128,14 +230,17 @@ def _index_state_maps(state: dict[str, Any]) -> tuple[dict[str, dict[str, Any]],
     return by_route, by_id
 
 
-def build_index(root_dir: Path) -> dict[str, Any]:
-    """Construye el índice dinámico de documentos maestros y reportes."""
-    state = _load_state(root_dir)
+def build_index(root_dir: Path, raw_site: str | None = None) -> dict[str, Any]:
+    """Construye el índice dinámico de documentos maestros y reportes para un sitio."""
+    root_resolved = root_dir.resolve()
+    site_root, site_id = resolve_site_root(root_resolved, raw_site)
+    state = _load_state(site_root)
     by_route, by_id = _index_state_maps(state)
 
     maestros: list[dict[str, Any]] = []
     for doc in MASTER_DOCS:
-        path = root_dir / doc["ruta"]
+        base = root_resolved if doc["ruta"] in SHARED_ROOT_DOCS else site_root
+        path = base / doc["ruta"]
         exists = path.is_file()
         maestros.append(
             {
@@ -150,7 +255,7 @@ def build_index(root_dir: Path) -> dict[str, Any]:
         )
 
     reportes: list[dict[str, Any]] = []
-    reportes_dir = root_dir / "reportes"
+    reportes_dir = site_root / "reportes"
     if reportes_dir.is_dir():
         for file_path in sorted(reportes_dir.glob("*.md")):
             rel_route = f"reportes/{file_path.name}"
@@ -182,6 +287,7 @@ def build_index(root_dir: Path) -> dict[str, Any]:
     reportes.sort(key=lambda item: (item["id"] is None, -(item["id"] or 0), item["titulo"].lower()))
 
     return {
+        "sitio": site_id or "",
         "ultima_ejecucion": state.get("ultima_ejecucion"),
         "total_maestros": sum(1 for item in maestros if item["existe"]),
         "total_reportes": len(reportes),
@@ -190,14 +296,21 @@ def build_index(root_dir: Path) -> dict[str, Any]:
     }
 
 
-def build_document_payload(root_dir: Path, raw_ruta: str) -> dict[str, Any]:
+def build_document_payload(
+    root_dir: Path,
+    raw_ruta: str,
+    raw_site: str | None = None,
+) -> dict[str, Any]:
     """Lee un documento permitido y adjunta metadatos cuando corresponde."""
-    file_path, normalized = resolve_allowed_file(root_dir, raw_ruta)
+    root_resolved = root_dir.resolve()
+    site_root, site_id = resolve_site_root(root_resolved, raw_site)
+    file_path, normalized = resolve_allowed_file(root_resolved, raw_ruta, raw_site=raw_site)
     content = file_path.read_text(encoding="utf-8-sig")
 
     master_match = next((doc for doc in MASTER_DOCS if doc["ruta"] == normalized), None)
     if master_match:
         return {
+            "sitio": site_id or "",
             "ruta": normalized,
             "titulo": master_match["titulo"],
             "categoria": "maestro",
@@ -210,6 +323,7 @@ def build_document_payload(root_dir: Path, raw_ruta: str) -> dict[str, Any]:
 
     if normalized == "estado_monitoreo.json":
         return {
+            "sitio": site_id or "",
             "ruta": normalized,
             "titulo": "Estado de monitoreo",
             "categoria": "estado",
@@ -217,7 +331,7 @@ def build_document_payload(root_dir: Path, raw_ruta: str) -> dict[str, Any]:
             "contenido": content,
         }
 
-    state = _load_state(root_dir)
+    state = _load_state(site_root)
     by_route, by_id = _index_state_maps(state)
     stem_match = REPORT_FILENAME_RE.match(file_path.stem)
     parsed_id = int(stem_match.group(1)) if stem_match else None
@@ -225,6 +339,7 @@ def build_document_payload(root_dir: Path, raw_ruta: str) -> dict[str, Any]:
     meta = by_route.get(normalized) or (by_id.get(str(parsed_id)) if parsed_id is not None else None) or {}
 
     return {
+        "sitio": site_id or "",
         "ruta": normalized,
         "titulo": meta.get("titulo") or parsed_title,
         "categoria": "reporte",
@@ -281,18 +396,30 @@ class VisorRequestHandler(BaseHTTPRequestHandler):
             self._send_bytes(200, "text/html; charset=utf-8", html_bytes)
             return
 
+        if path == "/api/sitios":
+            self._send_json(200, discover_sites(self.root_dir))
+            return
+
         if path == "/api/indice":
-            self._send_json(200, build_index(self.root_dir))
+            params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+            raw_site = (params.get("sitio") or [None])[0]
+            try:
+                self._send_json(200, build_index(self.root_dir, raw_site=raw_site))
+            except PermissionError:
+                self._send_json(403, {"error": "Sitio no permitido."})
+            except FileNotFoundError:
+                self._send_json(404, {"error": "Sitio no encontrado."})
             return
 
         if path == "/api/documento":
-            params = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+            params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
             raw_ruta = (params.get("ruta") or [""])[0]
+            raw_site = (params.get("sitio") or [None])[0]
             if not raw_ruta:
                 self._send_json(400, {"error": "Falta el parámetro 'ruta'."})
                 return
             try:
-                payload = build_document_payload(self.root_dir, raw_ruta)
+                payload = build_document_payload(self.root_dir, raw_ruta, raw_site=raw_site)
             except PermissionError:
                 self._send_json(403, {"error": "Acceso denegado."})
                 return

@@ -28,7 +28,8 @@ flowchart LR
 | [GEMINI.md](GEMINI.md) | Regla permanente del workspace (estándares de reportes, solo lectura en WordPress y protección de credenciales). |
 | [.agents/skills/monitoreo-editorial/SKILL.md](.agents/skills/monitoreo-editorial/SKILL.md) | Workflow repetible listo para ejecutarse en Antigravity (`/monitoreo-editorial`). |
 | [config.example.json](config.example.json) | Plantilla segura de configuración **sin credenciales reales** para clonar en nuevos sitios. |
-| [.gitignore](.gitignore) | Bloquea `config.json`, archivos `.env*`, cachés y temporales para evitar filtraciones en Git. |
+| [.gitignore](.gitignore) | Bloquea `sitios/`, `config.json`, archivos `.env*`, salidas locales, cachés y temporales para evitar filtraciones en Git. |
+| `sitios/<nombre>/` | Espacios aislados multi-sitio (no versionados). Cada sitio contiene su propio `config.json`, `guia_tono.md`, `estado_monitoreo.json`, `paginas_limpias.json`, `reportes/` y opcionalmente `resumen_ejecutivo_sitio.md`. |
 | `paginas_limpias.json` | Inventario normalizado generado automáticamente por `wp_extractor.py` (UTF-8 sin BOM). |
 | `reportes/` | Reportes individuales `<id>_<titulo>.md` con 3 secciones: Diagnóstico, Tabla comparativa y Ajustes SEO en Elementor. |
 | [resumen_ejecutivo_sitio.md](resumen_ejecutivo_sitio.md) | Consolidación priorizada de hallazgos de todo el sitio (Alta, Media y Baja/SEO). |
@@ -77,16 +78,28 @@ flowchart LR
 
 ---
 
-## 3. Comandos de operación diaria
+## 3. Comandos de operación diaria (multi-sitio y raíz)
+
+El motor soporta múltiples sitios desde una única instalación usando `--init-site <nombre>` y `--site <nombre>` (si se omite `--site`, mantiene compatibilidad leyendo y guardando en la raíz del proyecto).
+
+### Inicializar un nuevo sitio
+```powershell
+python agente_auditor.py --init-site mi-sitio
+```
+Crea `sitios/mi-sitio/` copiando `config.example.json` → `config.json` y `guia_tono.md` (sin sobrescribir archivos existentes si vuelves a ejecutarlo).
 
 | Objetivo | Comando |
 | :--- | :--- |
-| **Ver qué páginas son nuevas o cambiaron** (descarga `GET` desde WordPress, **0 consumo** de Gemini) | `python agente_auditor.py --sync --incremental --dry-run` |
-| **Sincronizar y auditar solo páginas nuevas o modificadas** | `python agente_auditor.py --sync --incremental` |
-| **Auditar o reauditar una página específica** | `python agente_auditor.py --ids 4739` |
-| **Auditar usando solo el `paginas_limpias.json` local** | `python agente_auditor.py --incremental` |
-| **Ajustar pausa o modelo** | `python agente_auditor.py --sync --incremental --delay 6 --model gemini-3.5-flash-lite` |
-| **Abrir visor web local de reportes** | `python visor_reportes.py` |
+| **Crear carpeta para un sitio nuevo** | `python agente_auditor.py --init-site mi-sitio` |
+| **Descargar páginas limpias de un sitio** (`GET` WordPress) | `python wp_extractor.py --site mi-sitio` |
+| **Ver qué páginas son nuevas o cambiaron** (`GET`, **0 consumo** de Gemini) | `python agente_auditor.py --site mi-sitio --sync --incremental --dry-run` |
+| **Sincronizar y auditar solo páginas nuevas o modificadas** | `python agente_auditor.py --site mi-sitio --sync --incremental` |
+| **Auditar o reauditar una página específica** | `python agente_auditor.py --site mi-sitio --ids 4739` |
+| **Auditar usando solo el `paginas_limpias.json` local del sitio** | `python agente_auditor.py --site mi-sitio --incremental` |
+| **Ajustar pausa o modelo** | `python agente_auditor.py --site mi-sitio --sync --incremental --delay 6 --model gemini-3.5-flash-lite` |
+| **Abrir visor web local multi-sitio** | `python visor_reportes.py` |
+
+*(Si omites `--site mi-sitio`, los comandos operan directamente sobre los archivos en la raíz del proyecto.)*
 
 ### Variables de entorno soportadas (alternativa a `config.json`)
 Tanto `agente_auditor.py` como `wp_extractor.py` priorizan variables de entorno si están definidas:
@@ -107,6 +120,7 @@ Opciones disponibles:
 - `--no-browser` (arranca el servidor sin abrir el navegador automáticamente).
 
 Características incluidas:
+- **Selector desplegable multi-sitio** en la cabecera del menú lateral izquierdo para alternar entre todas las carpetas detectadas dentro de `sitios/`.
 - **Menú lateral izquierdo fijo** con buscador en vivo por nombre, ID o URL.
 - **Modo Claro y Modo Oscuro** persistente.
 - **Resaltado visual** tipo badge para `[Revisión manual]` y etiquetas SEO (`H1`, `H2`, `H3`, `BOTON_CTA`, `P`, `LI`).

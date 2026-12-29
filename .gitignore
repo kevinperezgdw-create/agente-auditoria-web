@@ -4,6 +4,7 @@ config.json
 .env.*
 
 # Datos y salidas específicos de cada sitio
+sitios/
 estado_monitoreo.json
 paginas_limpias.json
 resumen_ejecutivo_sitio.md

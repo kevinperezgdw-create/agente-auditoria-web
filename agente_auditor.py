@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sys
 import time
 import urllib.error
@@ -19,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from wp_extractor import sync_wp_pages
+from wp_extractor import resolve_site_dir, sync_wp_pages, validate_site_name
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_DELAY = 4.0
@@ -121,8 +122,48 @@ def load_monitoring_state(path: Path) -> dict[str, Any]:
     return state
 
 
+def init_site(site: str, root_dir: Path | None = None) -> int:
+    """Crea la estructura sitios/<nombre>/ copiando config.example.json y guia_tono.md."""
+    base_root = root_dir if root_dir is not None else Path(".")
+    site_name = validate_site_name(site)
+    site_dir = resolve_site_dir(site_name, base_root)
+
+    config_template = base_root / "config.example.json"
+    tone_template = base_root / "guia_tono.md"
+    if not config_template.is_file():
+        raise FileNotFoundError(f"No se encontró la plantilla: {config_template}")
+    if not tone_template.is_file():
+        raise FileNotFoundError(f"No se encontró la plantilla: {tone_template}")
+
+    site_dir.mkdir(parents=True, exist_ok=True)
+    target_config = site_dir / "config.json"
+    target_tone = site_dir / "guia_tono.md"
+
+    if target_config.exists():
+        print(f"Se conserva existente: {target_config}")
+    else:
+        shutil.copy2(config_template, target_config)
+        print(f"Creado: {target_config} (desde {config_template})")
+
+    if target_tone.exists():
+        print(f"Se conserva existente: {target_tone}")
+    else:
+        shutil.copy2(tone_template, target_tone)
+        print(f"Creado: {target_tone} (desde {tone_template})")
+
+    print(
+        f"\nSitio '{site_name}' listo en {site_dir}.\n"
+        f"Siguientes pasos:\n"
+        f"  1. Completa credenciales en {target_config} (o usa variables GEMINI_API_KEY / WP_*).\n"
+        f"  2. Personaliza {target_tone} con la voz de marca del sitio.\n"
+        f"  3. Ejecuta: python agente_auditor.py --site {site_name} --sync --incremental --dry-run"
+    )
+    return 0
+
+
 def save_monitoring_state(path: Path, state: dict[str, Any]) -> None:
     """Guarda estado_monitoreo.json en UTF-8 sin BOM."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps(state, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -353,10 +394,11 @@ def save_report(report_dir: Path, page: dict[str, Any], markdown_text: str) -> P
     return output_path
 
 
-def format_relative_path(path: Path) -> str:
+def format_relative_path(path: Path, base_dir: Path | None = None) -> str:
     """Devuelve ruta relativa con separadores POSIX para estado_monitoreo.json."""
+    reference = base_dir if base_dir is not None else Path.cwd()
     try:
-        return path.resolve().relative_to(Path.cwd().resolve()).as_posix()
+        return path.resolve().relative_to(reference.resolve()).as_posix()
     except ValueError:
         return path.as_posix()
 
@@ -378,6 +420,7 @@ def run_audit(
     dry_run: bool = False,
     provider_mode: str = "auto",
     sync: bool = False,
+    base_dir: Path | None = None,
 ) -> int:
     """Ejecuta la selección y auditoría editorial según el modo solicitado."""
     pages = load_pages(pages_file, sync=sync, config_path=config_file)
@@ -438,7 +481,7 @@ def run_audit(
                     "url": page.get("url", ""),
                     "ultima_modificacion": page.get("ultima_modificacion"),
                     "ultima_auditoria": now_iso,
-                    "archivo_reporte": format_relative_path(output_path),
+                    "archivo_reporte": format_relative_path(output_path, base_dir=base_dir),
                     "modelo": model,
                 }
                 save_monitoring_state(state_file, state)
@@ -502,36 +545,59 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"Segundos de espera entre páginas (por defecto: {DEFAULT_DELAY}).",
     )
     parser.add_argument(
+        "--site",
+        default=None,
+        help="Nombre del sitio dentro de sitios/<nombre>/ (si se omite, usa la raíz).",
+    )
+    parser.add_argument(
+        "--init-site",
+        default=None,
+        help="Crea sitios/<nombre>/ copiando config.example.json -> config.json y guia_tono.md.",
+    )
+    parser.add_argument(
         "--pages-file",
         type=Path,
-        default=Path("paginas_limpias.json"),
+        default=None,
         help="Ruta del JSON de páginas normalizadas.",
     )
     parser.add_argument(
         "--tone-file",
         type=Path,
-        default=Path("guia_tono.md"),
+        default=None,
         help="Ruta de la guía de tono editorial.",
     )
     parser.add_argument(
         "--state-file",
         type=Path,
-        default=Path("estado_monitoreo.json"),
+        default=None,
         help="Ruta del archivo de estado incremental.",
     )
     parser.add_argument(
         "--config-file",
         type=Path,
-        default=Path("config.json"),
+        default=None,
         help="Ruta del archivo de configuración local (no versionado).",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("reportes"),
+        default=None,
         help="Directorio donde se guardan los reportes Markdown.",
     )
     return parser.parse_args(argv)
+
+
+def resolve_audit_paths(
+    args: argparse.Namespace,
+) -> tuple[Path, Path, Path, Path, Path, Path]:
+    """Resuelve rutas de trabajo según --site o la raíz del proyecto."""
+    base_dir = resolve_site_dir(args.site)
+    pages_file = args.pages_file if args.pages_file is not None else base_dir / "paginas_limpias.json"
+    tone_file = args.tone_file if args.tone_file is not None else base_dir / "guia_tono.md"
+    state_file = args.state_file if args.state_file is not None else base_dir / "estado_monitoreo.json"
+    config_file = args.config_file if args.config_file is not None else base_dir / "config.json"
+    output_dir = args.output_dir if args.output_dir is not None else base_dir / "reportes"
+    return base_dir, pages_file, tone_file, state_file, config_file, output_dir
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -544,12 +610,18 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parse_args(argv)
     try:
+        if args.init_site:
+            return init_site(args.init_site)
+
+        base_dir, pages_file, tone_file, state_file, config_file, output_dir = (
+            resolve_audit_paths(args)
+        )
         return run_audit(
-            pages_file=args.pages_file,
-            tone_file=args.tone_file,
-            state_file=args.state_file,
-            config_file=args.config_file,
-            output_dir=args.output_dir,
+            pages_file=pages_file,
+            tone_file=tone_file,
+            state_file=state_file,
+            config_file=config_file,
+            output_dir=output_dir,
             model=args.model,
             delay=args.delay,
             ids=args.ids,
@@ -557,6 +629,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             provider_mode=args.provider,
             sync=args.sync,
+            base_dir=base_dir,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"ERROR fatal: {exc}", file=sys.stderr)

@@ -6,10 +6,13 @@ en otros sitios WordPress y el despliegue en Google Cloud.
 
 from __future__ import annotations
 
+import argparse
 import base64
 import html
 import json
 import os
+import re
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -22,6 +25,27 @@ SKIP_TAGS = {"script", "style", "noscript", "svg"}
 DEFAULT_TIMEOUT = 60
 DEFAULT_PER_PAGE = 100
 USER_AGENT = "AgenteAuditoriaWeb/1.0"
+SITES_DIR_NAME = "sitios"
+SITE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+
+
+def validate_site_name(site: str) -> str:
+    """Valida que el nombre del sitio sea seguro y no permita path traversal."""
+    cleaned = str(site or "").strip()
+    if not SITE_NAME_RE.fullmatch(cleaned):
+        raise ValueError(
+            "Nombre de sitio inválido. Usa solo letras, números, guiones o guiones bajos "
+            "(1-64 caracteres, empezando por letra o número)."
+        )
+    return cleaned
+
+
+def resolve_site_dir(site: str | None, root_dir: Path | None = None) -> Path:
+    """Resuelve el directorio base para un sitio (sitios/<nombre>/) o la raíz."""
+    base = root_dir if root_dir is not None else Path(".")
+    if site is None or not str(site).strip():
+        return base
+    return base / SITES_DIR_NAME / validate_site_name(site)
 
 
 # ---------------------------------------------------------------------------
@@ -250,6 +274,7 @@ def clean_wp_pages(raw_pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def save_clean_pages(pages: list[dict[str, Any]], output_path: Path) -> None:
     """Guarda paginas_limpias.json en UTF-8 sin BOM."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
         json.dumps(pages, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -258,12 +283,17 @@ def save_clean_pages(pages: list[dict[str, Any]], output_path: Path) -> None:
 
 
 def sync_wp_pages(
-    config_path: Path,
-    output_path: Path,
+    config_path: Path | None = None,
+    output_path: Path | None = None,
     timeout: int = DEFAULT_TIMEOUT,
+    site: str | None = None,
 ) -> list[dict[str, Any]]:
     """Sincroniza y limpia las páginas publicadas desde WordPress (solo lectura GET)."""
-    cfg = load_wp_config(config_path)
+    site_dir = resolve_site_dir(site)
+    resolved_config = config_path if config_path is not None else site_dir / "config.json"
+    resolved_output = output_path if output_path is not None else site_dir / "paginas_limpias.json"
+
+    cfg = load_wp_config(resolved_config)
     raw_pages = fetch_wp_pages(
         wp_url=cfg["wp_url"],
         wp_user=cfg["wp_user"],
@@ -271,9 +301,65 @@ def sync_wp_pages(
         timeout=timeout,
     )
     cleaned_pages = clean_wp_pages(raw_pages)
-    save_clean_pages(cleaned_pages, output_path)
+    save_clean_pages(cleaned_pages, resolved_output)
     print(
         f"Sincronización WordPress (GET) completada desde {cfg['wp_url']}: "
-        f"{len(cleaned_pages)} páginas guardadas en {output_path}"
+        f"{len(cleaned_pages)} páginas guardadas en {resolved_output}"
     )
     return cleaned_pages
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Extractor de solo lectura (GET) para WordPress + Elementor."
+    )
+    parser.add_argument(
+        "--site",
+        default=None,
+        help="Nombre del sitio dentro de sitios/<nombre>/ (si se omite, usa la raíz).",
+    )
+    parser.add_argument(
+        "--config-file",
+        type=Path,
+        default=None,
+        help="Ruta personalizada de config.json (prioriza variables de entorno WP_*).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Ruta de salida para paginas_limpias.json.",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_TIMEOUT,
+        help=f"Tiempo límite HTTP en segundos (por defecto: {DEFAULT_TIMEOUT}).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:  # noqa: BLE001
+                pass
+
+    args = parse_args(argv)
+    try:
+        sync_wp_pages(
+            config_path=args.config_file,
+            output_path=args.output,
+            timeout=args.timeout,
+            site=args.site,
+        )
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR fatal: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
