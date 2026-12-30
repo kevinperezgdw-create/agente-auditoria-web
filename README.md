@@ -31,7 +31,7 @@ flowchart LR
 | [.agents/skills/monitoreo-editorial/SKILL.md](.agents/skills/monitoreo-editorial/SKILL.md) | Workflow repetible listo para ejecutarse en Antigravity (`/monitoreo-editorial`). |
 | [config.example.json](config.example.json) | Plantilla segura de configuración **sin credenciales reales** para clonar en nuevos sitios. |
 | [.gitignore](.gitignore) | Bloquea `sitios/`, `config.json`, archivos `.env*`, salidas locales, cachés y temporales para evitar filtraciones en Git. |
-| `sitios/<nombre>/` | Espacios aislados multi-sitio (no versionados). Cada sitio contiene su propio `config.json`, `guia_tono.md`, `estado_monitoreo.json`, `paginas_limpias.json`, `paginas_limpias_prev.json`, `reportes/`, `mapa_urls.md`, `reporte_seguridad.md` y opcionalmente `resumen_ejecutivo_sitio.md`. |
+| `sitios/<nombre>/` | Espacios aislados multi-sitio (no versionados). Cada sitio contiene su propio `config.json`, `guia_tono.md`, `estado_monitoreo.json`, `paginas_limpias.json`, `paginas_limpias_prev.json`, `reportes/`, `historial/` (`linea_base/` y versiones archivadas), `mapa_urls.md`, `reporte_seguridad.md` y opcionalmente `resumen_ejecutivo_sitio.md`. |
 | `paginas_limpias.json` | Inventario normalizado generado automáticamente por `wp_extractor.py` (UTF-8 sin BOM). |
 | `reportes/` | Reportes individuales `<id>_<titulo>.md` con 3 secciones: Diagnóstico, Tabla comparativa y Ajustes SEO en Elementor. |
 | [resumen_ejecutivo_sitio.md](resumen_ejecutivo_sitio.md) | Consolidación priorizada de hallazgos de todo el sitio (Alta, Media y Baja/SEO). |
@@ -105,9 +105,15 @@ Crea `sitios/mi-sitio/` copiando `config.example.json` → `config.json` y `guia
 | **Ejecutar Mapa de URLs + Seguridad y anomalías** (enlaces rotos, diff y consistencia) | `python agente_auditor.py --site mi-sitio --sync --security` |
 | **Auditar omitiendo la generación del resumen ejecutivo** | `python agente_auditor.py --site mi-sitio --sync --incremental --no-summary` |
 | **Ajustar pausa o modelo** | `python agente_auditor.py --site mi-sitio --sync --incremental --delay 6 --model gemini-3.5-flash-lite` |
+| **Congelar Línea Base inmutable** (`historial/linea_base/`) | `python agente_auditor.py --site mi-sitio --freeze-baseline` |
+| **Simular congelación de Línea Base** (`0` escrituras) | `python agente_auditor.py --site mi-sitio --freeze-baseline --dry-run` |
 | **Abrir visor web local multi-sitio** | `python visor_reportes.py` |
 
 *(Si omites `--site mi-sitio`, los comandos operan directamente sobre los archivos en la raíz del proyecto.)*
+
+### Línea Base inmutable y verificación automática de correcciones
+- **Congelación automática y manual:** en sitios nuevos, la primera auditoría completa con `resumen_ejecutivo_sitio.md` congela automáticamente `historial/linea_base/`. Para sitios existentes, usa `--freeze-baseline` (nunca sobrescribe una línea base ya creada).
+- **Auditoría comparativa:** antes de sobrescribir un reporte existente, el motor archiva la versión anterior en `historial/reportes/<id>_v<N>_<YYYY-MM-DD>.md`, numera hallazgos (`H-01`, `H-02`, ...), añade la sección `### 0. Verificación de correcciones` (`✅ Corregido`, `⚠️ Parcial`, `❌ Pendiente`, `🆕 Nuevo`), guarda `version` y conteos en `estado_monitoreo.json` e incluye **Progreso de Correcciones** en `resumen_ejecutivo_sitio.md`.
 
 ### Generación automática de `resumen_ejecutivo_sitio.md`
 - Al finalizar una auditoría normal (sin `--dry-run` ni `--no-summary`), `agente_auditor.py` consolida automáticamente `resumen_ejecutivo_sitio.md` (UTF-8 sin BOM) si se auditó/actualizó al menos 1 página **o** si aún no existe el resumen y hay reportes en `reportes/`.
@@ -134,6 +140,8 @@ Opciones disponibles:
 
 Características incluidas:
 - **Selector desplegable multi-sitio** en la cabecera del menú lateral izquierdo para alternar entre todas las carpetas detectadas dentro de `sitios/`.
+- **Selector de versiones** en la cabecera del documento (`Versión actual (vN)`, versiones archivadas y `v1 — Línea Base`).
+- **Exportación a PDF / impresión** mediante el botón **"Imprimir / Guardar PDF"** con estilos `@media print` en tema claro corporativo.
 - **Menú lateral izquierdo fijo** con buscador en vivo por nombre, ID o URL.
 - **Modo Claro y Modo Oscuro** persistente.
 - **Resaltado visual** tipo badge para `[Revisión manual]` y etiquetas SEO (`H1`, `H2`, `H3`, `BOTON_CTA`, `P`, `LI`).

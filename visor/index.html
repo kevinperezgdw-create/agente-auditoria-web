@@ -658,6 +658,69 @@
     .badge-h3 { background: var(--h3-bg); color: var(--h3-text); }
     .badge-seo { background: var(--bg-subtle); color: var(--text-muted); border: 1px solid var(--border); }
     .badge-cta { background: var(--cta-bg); color: var(--cta-text); }
+    .badge-ok { background: #dcfce7; color: #166534; border: 1px solid #86efac; }
+    .badge-warn { background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }
+    .badge-err { background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }
+    .badge-new { background: #dbeafe; color: #1e40af; border: 1px solid #93c5fd; }
+    .badge-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      background: var(--bg-subtle);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .badge-baseline {
+      background: #ede9fe;
+      color: #5b21b6;
+      border: 1px solid #c4b5fd;
+    }
+
+    .doc-header-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .version-select {
+      padding: 6px 10px;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      outline: none;
+    }
+
+    .version-select:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+
+    .print-btn {
+      padding: 6px 12px;
+      border: 1px solid var(--accent);
+      border-radius: 7px;
+      background: var(--accent-soft);
+      color: var(--accent-hover);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .print-btn:hover {
+      background: var(--accent);
+      color: #ffffff;
+    }
+
+    .print-header {
+      display: none;
+    }
 
     .state-msg {
       padding: 40px 24px;
@@ -694,6 +757,112 @@
       }
       .mobile-bar { display: flex; }
       .doc-body { padding: 20px 18px; }
+    }
+
+    @media print {
+      @page {
+        margin: 14mm;
+      }
+
+      html, body, [data-theme="dark"] {
+        --bg: #ffffff;
+        --bg-elevated: #ffffff;
+        --bg-sidebar: #ffffff;
+        --bg-subtle: #f1f5f9;
+        --text: #0f172a;
+        --text-muted: #475569;
+        --border: #cbd5e1;
+        --accent: #1d4ed8;
+        --accent-soft: #eff6ff;
+        --accent-hover: #1e40af;
+        --inline-code-bg: #f1f5f9;
+        --code-bg: #f8fafc;
+        --code-text: #0f172a;
+        background: #ffffff !important;
+        color: #0f172a !important;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+
+      .sidebar,
+      .mobile-bar,
+      .backdrop,
+      .doc-header-actions,
+      .copy-btn,
+      .proposal-actions,
+      .code-copy-btn {
+        display: none !important;
+      }
+
+      .main {
+        margin-left: 0 !important;
+        padding: 0 !important;
+      }
+
+      .content-shell {
+        max-width: 100% !important;
+      }
+
+      .print-header {
+        display: block !important;
+        border-bottom: 2px solid #0f172a;
+        padding-bottom: 8px;
+        margin-bottom: 14px;
+        font-size: 11px;
+        color: #334155;
+      }
+
+      .print-header strong {
+        font-size: 13px;
+        color: #0f172a;
+      }
+
+      .doc-header,
+      .doc-body {
+        border: none !important;
+        box-shadow: none !important;
+        padding: 0 !important;
+        margin-bottom: 12px !important;
+        background: #ffffff !important;
+      }
+
+      .doc-body {
+        font-size: 11px !important;
+        line-height: 1.45 !important;
+      }
+
+      .table-wrap {
+        overflow: visible !important;
+        border: 1px solid #cbd5e1 !important;
+      }
+
+      table {
+        font-size: 9.5px !important;
+      }
+
+      thead {
+        display: table-header-group;
+      }
+
+      tr, blockquote, .code-wrap {
+        break-inside: avoid;
+        page-break-inside: avoid;
+      }
+
+      h1, h2, h3 {
+        break-after: avoid;
+        page-break-after: avoid;
+      }
+
+      .badge {
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+
+      a {
+        color: #1e3a8a !important;
+        text-decoration: none !important;
+      }
     }
   </style>
 </head>
@@ -744,6 +913,7 @@
       </div>
 
       <div class="content-shell">
+        <div class="print-header" id="printHeader"></div>
         <header class="doc-header" id="docHeader" style="display:none;"></header>
         <article class="doc-body" id="docBody">
           <div class="state-msg">Cargando visor editorial...</div>
@@ -759,6 +929,8 @@
         activeSite: "",
         index: { maestros: [], reportes: [], ultima_ejecucion: null },
         activeRuta: null,
+        activeSidebarRuta: null,
+        versions: [],
         query: "",
       };
 
@@ -774,6 +946,7 @@
         themeBtn: document.getElementById("themeBtn"),
         themeBtnMobile: document.getElementById("themeBtnMobile"),
         statusSummary: document.getElementById("statusSummary"),
+        printHeader: document.getElementById("printHeader"),
         docHeader: document.getElementById("docHeader"),
         docBody: document.getElementById("docBody"),
       };
@@ -883,6 +1056,13 @@
               /\[Revisi[oó]n manual[^\]]*\]|\(Revisi[oó]n manual[^)]*\)/gi,
               (m) => `<span class="badge badge-manual">${m}</span>`
             );
+            // Estados de verificación de correcciones
+            s = s.replace(/✅\s*Corregido/gi, (m) => `<span class="badge badge-ok">${m}</span>`);
+            s = s.replace(/⚠️?\s*Parcial/gi, (m) => `<span class="badge badge-warn">${m}</span>`);
+            s = s.replace(/❌\s*Pendiente/gi, (m) => `<span class="badge badge-err">${m}</span>`);
+            s = s.replace(/🆕\s*Nuevo/gi, (m) => `<span class="badge badge-new">${m}</span>`);
+            // Códigos de hallazgo H-01..H-999
+            s = s.replace(/\b(H-\d{2,3})\b/g, (_, code) => `<span class="badge badge-code">${code}</span>`);
             // [BOTON_CTA]
             s = s.replace(
               /\[BOT[OÓ]N_CTA\]/gi,
@@ -1164,7 +1344,7 @@
           html += `<div class="empty-nav">Sin coincidencias</div>`;
         } else {
           maestros.forEach((doc) => {
-            const active = state.activeRuta === doc.ruta ? "active" : "";
+            const active = (state.activeSidebarRuta || state.activeRuta) === doc.ruta ? "active" : "";
             html += `<button type="button" class="nav-item ${active}" data-ruta="${escapeHtml(doc.ruta)}">` +
               `<div class="nav-item-top"><span class="nav-item-title">${escapeHtml(doc.titulo)}</span></div>` +
               `<div class="nav-item-meta"><span>${escapeHtml(doc.descripcion || doc.ruta)}</span></div>` +
@@ -1178,12 +1358,13 @@
           html += `<div class="empty-nav">${q ? "No hay páginas que coincidan" : "Aún no hay reportes generados"}</div>`;
         } else {
           reportes.forEach((rep) => {
-            const active = state.activeRuta === rep.ruta ? "active" : "";
+            const active = (state.activeSidebarRuta || state.activeRuta) === rep.ruta ? "active" : "";
             const idBadge = rep.id !== null && rep.id !== undefined ? `<span class="id-tag">#${escapeHtml(rep.id)}</span>` : "";
+            const verBadge = rep.version && rep.version > 1 ? `<span class="id-tag">v${escapeHtml(rep.version)}</span>` : "";
             const manualDot = rep.tiene_revision_manual ? `<span class="manual-dot" title="Contiene [Revisión manual]"></span>` : "";
             html += `<button type="button" class="nav-item ${active}" data-ruta="${escapeHtml(rep.ruta)}">` +
               `<div class="nav-item-top"><span class="nav-item-title">${escapeHtml(rep.titulo)}</span>${manualDot}</div>` +
-              `<div class="nav-item-meta">${idBadge}<span>${rep.tiene_revision_manual ? "Revisión manual" : "Auditado"}</span></div>` +
+              `<div class="nav-item-meta">${idBadge}${verBadge}<span>${rep.tiene_revision_manual ? "Revisión manual" : "Auditado"}</span></div>` +
               `</button>`;
           });
         }
@@ -1269,11 +1450,35 @@
         renderSidebar();
       }
 
-      function renderDocHeader(doc) {
+      function updatePrintHeader(doc) {
+        const meta = doc.metadata || {};
+        const siteLabel = state.activeSite || "Raíz del proyecto";
+        const versionLabel = meta.etiqueta_version || "Versión actual";
+        const exportDate = new Date().toLocaleString("es-CO", {
+          year: "numeric",
+          month: "short",
+          day: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        });
+        el.printHeader.innerHTML =
+          `<strong>Agente de Auditoría Web — ${escapeHtml(siteLabel)}</strong><br>` +
+          `Documento: ${escapeHtml(doc.titulo)} · Versión: ${escapeHtml(versionLabel)} · Exportado: ${escapeHtml(exportDate)}`;
+      }
+
+      function renderDocHeader(doc, versions = []) {
         const meta = doc.metadata || {};
         const chips = [];
+        if (meta.es_linea_base) {
+          chips.push(`<span class="badge badge-baseline">Línea Base inmutable</span>`);
+        } else if (meta.es_historica) {
+          chips.push(`<span class="badge badge-warn">Versión archivada (solo lectura)</span>`);
+        }
         if (meta.id !== undefined && meta.id !== null) {
           chips.push(`<span class="meta-chip">ID: <strong>${escapeHtml(meta.id)}</strong></span>`);
+        }
+        if (meta.version !== undefined && meta.version !== null) {
+          chips.push(`<span class="meta-chip">Versión: <strong>v${escapeHtml(meta.version)}</strong></span>`);
         }
         if (meta.url) {
           chips.push(`<a class="meta-chip" href="${escapeHtml(meta.url)}" target="_blank" rel="noopener noreferrer">Abrir en WordPress ↗</a>`);
@@ -1291,31 +1496,75 @@
           chips.push(`<span class="badge badge-manual">Contiene [Revisión manual]</span>`);
         }
 
+        let versionSelectHtml = "";
+        if (Array.isArray(versions) && versions.length > 0) {
+          const opts = versions
+            .map(
+              (v) =>
+                `<option value="${escapeHtml(v.ruta)}" ${v.ruta === doc.ruta ? "selected" : ""}>` +
+                `${escapeHtml(v.etiqueta)}</option>`
+            )
+            .join("");
+          versionSelectHtml =
+            `<select id="versionSelect" class="version-select" aria-label="Seleccionar versión">${opts}</select>`;
+        }
+
         el.docHeader.innerHTML =
           `<div class="doc-header-top">` +
-            `<h1 class="doc-title">${escapeHtml(doc.titulo)}</h1>` +
-            `<span class="doc-path">${escapeHtml(doc.ruta)}</span>` +
+            `<div>` +
+              `<h1 class="doc-title">${escapeHtml(doc.titulo)}</h1>` +
+              `<span class="doc-path">${escapeHtml(doc.ruta)}</span>` +
+            `</div>` +
+            `<div class="doc-header-actions">` +
+              versionSelectHtml +
+              `<button type="button" id="printBtn" class="print-btn" title="Imprimir o guardar como PDF">Imprimir / Guardar PDF</button>` +
+            `</div>` +
           `</div>` +
           (chips.length ? `<div class="meta-strip">${chips.join("")}</div>` : "");
         el.docHeader.style.display = "block";
+
+        const vSelect = document.getElementById("versionSelect");
+        if (vSelect) {
+          vSelect.addEventListener("change", () => {
+            if (vSelect.value) loadDocument(vSelect.value);
+          });
+        }
+        const printBtn = document.getElementById("printBtn");
+        if (printBtn) {
+          printBtn.addEventListener("click", () => {
+            updatePrintHeader(doc);
+            window.print();
+          });
+        }
+        updatePrintHeader(doc);
       }
 
       async function loadDocument(ruta) {
         state.activeRuta = ruta;
-        renderSidebar();
         el.docBody.innerHTML = `<div class="state-msg">Cargando documento...</div>`;
 
         try {
           const qs = new URLSearchParams({ ruta });
           if (state.activeSite) qs.set("sitio", state.activeSite);
-          const res = await fetch(`/api/documento?${qs.toString()}`, { cache: "no-store" });
-          if (!res.ok) {
-            const err = await res.json().catch(() => ({}));
-            throw new Error(err.error || `HTTP ${res.status}`);
+          const [docRes, verRes] = await Promise.all([
+            fetch(`/api/documento?${qs.toString()}`, { cache: "no-store" }),
+            fetch(`/api/versiones?${qs.toString()}`, { cache: "no-store" }).catch(() => null),
+          ]);
+          if (!docRes.ok) {
+            const err = await docRes.json().catch(() => ({}));
+            throw new Error(err.error || `HTTP ${docRes.status}`);
           }
-          const doc = await res.json();
+          const doc = await docRes.json();
+          let versions = [];
+          if (verRes && verRes.ok) {
+            const vData = await verRes.json().catch(() => ({}));
+            versions = Array.isArray(vData.versiones) ? vData.versiones : [];
+          }
+          state.versions = versions;
+          state.activeSidebarRuta = (doc.metadata && doc.metadata.ruta_actual) || doc.ruta;
+          renderSidebar();
           updateHash(state.activeSite, doc.ruta);
-          renderDocHeader(doc);
+          renderDocHeader(doc, versions);
 
           if (doc.ruta.endsWith(".json")) {
             el.docBody.innerHTML = `<div class="code-wrap"><pre><code>${escapeHtml(doc.contenido)}</code></pre></div>`;

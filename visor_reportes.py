@@ -55,7 +55,10 @@ MASTER_DOCS = (
 )
 
 SITES_DIR_NAME = "sitios"
+HISTORY_DIR_NAME = "historial"
+BASELINE_DIR_NAME = "linea_base"
 SITE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+ARCHIVE_FILENAME_RE = re.compile(r"^(\d+)_v(\d+)_(\d{4}-\d{2}-\d{2})\.md$", re.IGNORECASE)
 SHARED_ROOT_DOCS = {"README.md"}
 ALLOWED_ROOT_FILES = {doc["ruta"] for doc in MASTER_DOCS} | {"estado_monitoreo.json"}
 REPORT_FILENAME_RE = re.compile(r"^(\d+)_(.+)$")
@@ -207,6 +210,45 @@ def resolve_allowed_file(
             raise FileNotFoundError("Reporte no encontrado.")
         return candidate, normalized
 
+    if normalized == f"{HISTORY_DIR_NAME}/{BASELINE_DIR_NAME}/resumen_ejecutivo_sitio.md":
+        base_dir = (site_root / HISTORY_DIR_NAME / BASELINE_DIR_NAME).resolve()
+        if base_dir.parent.parent != site_root:
+            raise PermissionError("Acceso denegado.")
+        candidate = (base_dir / "resumen_ejecutivo_sitio.md").resolve()
+        if candidate.parent != base_dir:
+            raise PermissionError("Acceso denegado.")
+        if not candidate.is_file():
+            raise FileNotFoundError("Documento de línea base no encontrado.")
+        return candidate, normalized
+
+    if normalized.startswith(f"{HISTORY_DIR_NAME}/{BASELINE_DIR_NAME}/reportes/"):
+        rel_parts = normalized.split("/")
+        if len(rel_parts) != 4 or not rel_parts[3].lower().endswith(".md"):
+            raise PermissionError("Acceso denegado.")
+        brep_dir = (site_root / HISTORY_DIR_NAME / BASELINE_DIR_NAME / "reportes").resolve()
+        if brep_dir.parent.parent.parent != site_root:
+            raise PermissionError("Acceso denegado.")
+        candidate = (brep_dir / rel_parts[3]).resolve()
+        if candidate.parent != brep_dir:
+            raise PermissionError("Acceso denegado.")
+        if not candidate.is_file():
+            raise FileNotFoundError("Reporte de línea base no encontrado.")
+        return candidate, normalized
+
+    if normalized.startswith(f"{HISTORY_DIR_NAME}/reportes/"):
+        rel_parts = normalized.split("/")
+        if len(rel_parts) != 3 or not rel_parts[2].lower().endswith(".md"):
+            raise PermissionError("Acceso denegado.")
+        hist_rep_dir = (site_root / HISTORY_DIR_NAME / "reportes").resolve()
+        if hist_rep_dir.parent.parent != site_root:
+            raise PermissionError("Acceso denegado.")
+        candidate = (hist_rep_dir / rel_parts[2]).resolve()
+        if candidate.parent != hist_rep_dir:
+            raise PermissionError("Acceso denegado.")
+        if not candidate.is_file():
+            raise FileNotFoundError("Reporte histórico no encontrado.")
+        return candidate, normalized
+
     raise PermissionError("Acceso denegado.")
 
 
@@ -240,6 +282,142 @@ def _index_state_maps(state: dict[str, Any]) -> tuple[dict[str, dict[str, Any]],
         if archivo:
             by_route[archivo] = info
     return by_route, by_id
+
+
+def _load_baseline_meta(site_root: Path) -> dict[str, Any]:
+    meta_path = site_root / HISTORY_DIR_NAME / BASELINE_DIR_NAME / "metadatos.json"
+    if not meta_path.is_file():
+        return {}
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _find_current_report_route(site_root: Path, page_id: int) -> str | None:
+    reportes_dir = site_root / "reportes"
+    if not reportes_dir.is_dir():
+        return None
+    matches = sorted(reportes_dir.glob(f"{page_id}_*.md"))
+    return f"reportes/{matches[0].name}" if matches else None
+
+
+def build_versions_payload(
+    root_dir: Path,
+    raw_ruta: str,
+    raw_site: str | None = None,
+) -> dict[str, Any]:
+    """Devuelve las versiones disponibles (actual, archivadas y línea base) para un documento."""
+    root_resolved = root_dir.resolve()
+    site_root, site_id = resolve_site_root(root_resolved, raw_site)
+    normalized = normalize_relative_path(raw_ruta)
+    baseline_meta = _load_baseline_meta(site_root)
+    base_date = str(baseline_meta.get("fecha_congelacion", ""))[:10]
+    base_label = f"v1 — Línea Base ({base_date})" if base_date else "v1 — Línea Base"
+
+    versiones: list[dict[str, Any]] = []
+    ruta_actual = normalized
+
+    # Caso 1: resumen_ejecutivo_sitio.md (actual o línea base)
+    if normalized in (
+        "resumen_ejecutivo_sitio.md",
+        f"{HISTORY_DIR_NAME}/{BASELINE_DIR_NAME}/resumen_ejecutivo_sitio.md",
+    ):
+        ruta_actual = "resumen_ejecutivo_sitio.md"
+        if (site_root / "resumen_ejecutivo_sitio.md").is_file():
+            versiones.append(
+                {
+                    "ruta": "resumen_ejecutivo_sitio.md",
+                    "etiqueta": "Versión actual",
+                    "tipo": "actual",
+                    "es_linea_base": False,
+                }
+            )
+        b_rel = f"{HISTORY_DIR_NAME}/{BASELINE_DIR_NAME}/resumen_ejecutivo_sitio.md"
+        if (site_root / b_rel).is_file():
+            versiones.append(
+                {
+                    "ruta": b_rel,
+                    "etiqueta": f"Línea Base ({base_date})" if base_date else "Línea Base",
+                    "tipo": "linea_base",
+                    "es_linea_base": True,
+                }
+            )
+        return {"sitio": site_id or "", "ruta_actual": ruta_actual, "versiones": versiones}
+
+    # Caso 2: reporte individual (actual, archivado o línea base)
+    page_id: int | None = None
+    if normalized.startswith("reportes/"):
+        m = REPORT_FILENAME_RE.match(Path(normalized).stem)
+        if m:
+            page_id = int(m.group(1))
+    elif normalized.startswith(f"{HISTORY_DIR_NAME}/{BASELINE_DIR_NAME}/reportes/"):
+        m = REPORT_FILENAME_RE.match(Path(normalized).stem)
+        if m:
+            page_id = int(m.group(1))
+    elif normalized.startswith(f"{HISTORY_DIR_NAME}/reportes/"):
+        m = ARCHIVE_FILENAME_RE.match(Path(normalized).name) or REPORT_FILENAME_RE.match(Path(normalized).stem)
+        if m:
+            page_id = int(m.group(1))
+
+    if page_id is None:
+        return {"sitio": site_id or "", "ruta_actual": ruta_actual, "versiones": []}
+
+    state = _load_state(site_root)
+    _, by_id = _index_state_maps(state)
+    meta = by_id.get(str(page_id)) or {}
+    current_ver = int(meta.get("version", 1))
+
+    current_route = _find_current_report_route(site_root, page_id)
+    if current_route:
+        ruta_actual = current_route
+        versiones.append(
+            {
+                "ruta": current_route,
+                "etiqueta": f"Versión actual (v{current_ver})",
+                "tipo": "actual",
+                "version": current_ver,
+                "es_linea_base": False,
+            }
+        )
+
+    archive_dir = site_root / HISTORY_DIR_NAME / "reportes"
+    archived: list[tuple[int, str, str]] = []
+    if archive_dir.is_dir():
+        for path in archive_dir.glob(f"{page_id}_v*.md"):
+            m = ARCHIVE_FILENAME_RE.match(path.name)
+            if m and int(m.group(1)) == page_id:
+                archived.append((int(m.group(2)), m.group(3), f"{HISTORY_DIR_NAME}/reportes/{path.name}"))
+    archived.sort(key=lambda item: (-item[0], item[1]), reverse=False)
+    for ver_num, ver_date, rel_path in archived:
+        versiones.append(
+            {
+                "ruta": rel_path,
+                "etiqueta": f"v{ver_num} — {ver_date}",
+                "tipo": "historica",
+                "version": ver_num,
+                "fecha": ver_date,
+                "es_linea_base": False,
+            }
+        )
+
+    brep_dir = site_root / HISTORY_DIR_NAME / BASELINE_DIR_NAME / "reportes"
+    if brep_dir.is_dir():
+        b_matches = sorted(brep_dir.glob(f"{page_id}_*.md"))
+        if b_matches:
+            b_rel = f"{HISTORY_DIR_NAME}/{BASELINE_DIR_NAME}/reportes/{b_matches[0].name}"
+            versiones.append(
+                {
+                    "ruta": b_rel,
+                    "etiqueta": base_label,
+                    "tipo": "linea_base",
+                    "version": 1,
+                    "es_linea_base": True,
+                }
+            )
+
+    return {"sitio": site_id or "", "ruta_actual": ruta_actual, "versiones": versiones}
 
 
 def build_index(root_dir: Path, raw_site: str | None = None) -> dict[str, Any]:
@@ -291,6 +469,8 @@ def build_index(root_dir: Path, raw_site: str | None = None) -> dict[str, Any]:
                     "ultima_modificacion": meta.get("ultima_modificacion"),
                     "ultima_auditoria": meta.get("ultima_auditoria"),
                     "modelo": meta.get("modelo", ""),
+                    "version": int(meta.get("version", 1)),
+                    "verificacion": meta.get("verificacion"),
                     "tiene_revision_manual": bool(MANUAL_REVIEW_RE.search(content)),
                     "bytes": file_path.stat().st_size,
                 }
@@ -343,12 +523,50 @@ def build_document_payload(
             "contenido": content,
         }
 
+    baseline_summary_rel = f"{HISTORY_DIR_NAME}/{BASELINE_DIR_NAME}/resumen_ejecutivo_sitio.md"
+    if normalized == baseline_summary_rel:
+        baseline_meta = _load_baseline_meta(site_root)
+        b_date = str(baseline_meta.get("fecha_congelacion", ""))[:10]
+        return {
+            "sitio": site_id or "",
+            "ruta": normalized,
+            "titulo": "Resumen ejecutivo",
+            "categoria": "maestro",
+            "metadata": {
+                "descripcion": "Línea base inmutable del sitio",
+                "es_linea_base": True,
+                "es_historica": True,
+                "etiqueta_version": f"Línea Base ({b_date})" if b_date else "Línea Base",
+                "ruta_actual": "resumen_ejecutivo_sitio.md",
+                "bytes": file_path.stat().st_size,
+            },
+            "contenido": content,
+        }
+
     state = _load_state(site_root)
     by_route, by_id = _index_state_maps(state)
-    stem_match = REPORT_FILENAME_RE.match(file_path.stem)
-    parsed_id = int(stem_match.group(1)) if stem_match else None
-    parsed_title = stem_match.group(2).strip() if stem_match else file_path.stem
+    es_linea_base = normalized.startswith(f"{HISTORY_DIR_NAME}/{BASELINE_DIR_NAME}/reportes/")
+    es_historica = es_linea_base or normalized.startswith(f"{HISTORY_DIR_NAME}/reportes/")
+
+    arch_match = ARCHIVE_FILENAME_RE.match(file_path.name) if normalized.startswith(f"{HISTORY_DIR_NAME}/reportes/") else None
+    if arch_match:
+        parsed_id: int | None = int(arch_match.group(1))
+        parsed_title = f"ID {parsed_id}"
+        doc_version = int(arch_match.group(2))
+        etiqueta_version = f"v{doc_version} — {arch_match.group(3)}"
+    else:
+        stem_match = REPORT_FILENAME_RE.match(file_path.stem)
+        parsed_id = int(stem_match.group(1)) if stem_match else None
+        parsed_title = stem_match.group(2).strip() if stem_match else file_path.stem
+        doc_version = 1 if es_linea_base else None
+        etiqueta_version = "v1 — Línea Base" if es_linea_base else None
+
     meta = by_route.get(normalized) or (by_id.get(str(parsed_id)) if parsed_id is not None else None) or {}
+    if doc_version is None:
+        doc_version = int(meta.get("version", 1))
+    if etiqueta_version is None:
+        etiqueta_version = f"Versión actual (v{doc_version})"
+    ruta_actual = _find_current_report_route(site_root, parsed_id) if parsed_id is not None else normalized
 
     return {
         "sitio": site_id or "",
@@ -361,6 +579,12 @@ def build_document_payload(
             "ultima_modificacion": meta.get("ultima_modificacion"),
             "ultima_auditoria": meta.get("ultima_auditoria"),
             "modelo": meta.get("modelo", ""),
+            "version": doc_version,
+            "etiqueta_version": etiqueta_version,
+            "es_linea_base": es_linea_base,
+            "es_historica": es_historica,
+            "ruta_actual": ruta_actual or normalized,
+            "verificacion": None if es_historica else meta.get("verificacion"),
             "tiene_revision_manual": bool(MANUAL_REVIEW_RE.search(content)),
             "bytes": file_path.stat().st_size,
         },
@@ -423,6 +647,24 @@ class VisorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"error": "Sitio no encontrado."})
             return
 
+        if path == "/api/versiones":
+            params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+            raw_ruta = (params.get("ruta") or [""])[0]
+            raw_site = (params.get("sitio") or [None])[0]
+            if not raw_ruta:
+                self._send_json(400, {"error": "Falta el parámetro 'ruta'."})
+                return
+            try:
+                self._send_json(
+                    200,
+                    build_versions_payload(self.root_dir, raw_ruta, raw_site=raw_site),
+                )
+            except PermissionError:
+                self._send_json(403, {"error": "Acceso denegado."})
+            except FileNotFoundError:
+                self._send_json(404, {"error": "Sitio no encontrado."})
+            return
+
         if path == "/api/documento":
             params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
             raw_ruta = (params.get("ruta") or [""])[0]
@@ -444,7 +686,7 @@ class VisorRequestHandler(BaseHTTPRequestHandler):
         lower_path = urllib.parse.unquote(path).lower()
         if any(
             token in lower_path
-            for token in ("config", ".env", "paginas_limpias", "..", "\\")
+            for token in ("config", ".env", "paginas_limpias", "metadatos.json", "..", "\\")
         ):
             self._send_json(403, {"error": "Acceso denegado."})
             return

@@ -35,7 +35,11 @@ DEFAULT_BACKOFF_BASE = 3.0
 KEY_HEADER = "x-goog-api-key"
 
 REPORT_FILENAME_RE = re.compile(r"^(\d+)_(.+)$")
+ARCHIVE_FILENAME_RE = re.compile(r"^(\d+)_v(\d+)_(\d{4}-\d{2}-\d{2})\.md$", re.IGNORECASE)
 MANUAL_REVIEW_RE = re.compile(r"revisi[oó]n\s+manual", re.IGNORECASE)
+VERIFICATION_SECTION_RE = re.compile(r"###\s*0\.\s*Verificaci[oó]n\s+de\s+correcciones\b", re.IGNORECASE)
+HISTORY_DIR_NAME = "historial"
+BASELINE_DIR_NAME = "linea_base"
 
 SECTION_PATTERNS = (
     ("1. Diagnóstico general", re.compile(r"###\s*1\.\s*Diagn[oó]stico\b", re.IGNORECASE)),
@@ -230,13 +234,43 @@ def format_page_blocks(bloques: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def build_audit_prompt(guia_tono: str, page: dict[str, Any]) -> str:
-    """Genera el prompt estricto de auditoría editorial con 3 secciones."""
+def build_audit_prompt(
+    guia_tono: str,
+    page: dict[str, Any],
+    previous_report: str | None = None,
+    next_version: int = 1,
+) -> str:
+    """Genera el prompt estricto de auditoría (o reauditoría comparativa si hay reporte previo)."""
     titulo = page.get("titulo", "")
     page_id = page.get("id", "")
     url = page.get("url", "")
     ultima_mod = page.get("ultima_modificacion", "")
     contenido_texto = format_page_blocks(page.get("bloques", []))
+
+    if previous_report:
+        comparative_intro = f"""=== REPORTE DE AUDITORÍA ANTERIOR (PARA VERIFICACIÓN) ===
+{previous_report.strip()}
+
+=== MODO AUDITORÍA COMPARATIVA (VERSIÓN v{next_version}) ===
+Compara cada hallazgo previo (tenga o no código `H-XX`) contra el contenido y etiquetas HTML actuales (`[H1]`, `[H2]`, `[H3]`, `[P]`, `[LI]`, `[BOTON_CTA]`).
+Incluye AL INICIO del reporte la sección `### 0. Verificación de correcciones (vs. versión anterior)` con una tabla Markdown de exactamente estas 4 columnas:
+| Código | Hallazgo previo | Estado | Evidencia actual |
+Clasifica cada punto ÚNICAMENTE con uno de estos 4 estados:
+- `✅ Corregido`
+- `⚠️ Parcial`
+- `❌ Pendiente`
+- `🆕 Nuevo` (para errores o hallazgos nuevos que no estaban en el reporte anterior)
+
+"""
+        verification_format = """### 0. Verificación de correcciones (vs. versión anterior)
+| Código | Hallazgo previo | Estado | Evidencia actual |
+| :--- | :--- | :--- | :--- |
+(Una fila por cada hallazgo previo verificado más cualquier hallazgo nuevo.)
+
+"""
+    else:
+        comparative_intro = ""
+        verification_format = ""
 
     return f"""Eres un auditor editorial y especialista en SEO para WordPress y Elementor.
 Tu tarea es auditar el contenido de la siguiente página siguiendo estrictamente la Guía de Tono y Estilo proporcionada.
@@ -249,31 +283,33 @@ Título: {titulo}
 ID: {page_id}
 URL: {url}
 Última modificación: {ultima_mod}
+Versión del reporte: v{next_version}
 
 Contenido extraído:
 {contenido_texto}
 
-=== REGLAS DE AUDITORÍA ===
+{comparative_intro}=== REGLAS DE AUDITORÍA ===
 - No inventes datos institucionales, cifras, nombres propios ni testimonios reales.
 - No modifiques términos protegidos definidos en la Guía de Tono, referentes técnicos o institucionales, normas legales ni fechas históricas sin marcarlos explícitamente como [Revisión manual].
 - Detecta y señala errores ortográficos, palabras incompletas, texto repetido o placeholder, cambios bruscos de registro o mezclas de tratamiento (tú/usted/vos) y discordancias gramaticales.
 - Verifica que el uso de los términos propios, gentilicios, lemas o eslóganes definidos en la Guía de Tono sea consistente cuando aplique.
 - Evalúa la jerarquía HTML actual (debe existir un único H1 por página, H2 para secciones principales, H3 para tarjetas o subtítulos y P para párrafos).
+- Asigna códigos cortos consecutivos (`H-01`, `H-02`, `H-03`...) a cada hallazgo editorial en la columna `Sección / Bloque` (ej. `H-01 — Hero`) y continúa la numeración consecutiva en los ajustes SEO de la sección 3 (ej. `- [H-05] Cambiar H2 a H1...`).
 
 === FORMATO OBLIGATORIO DE SALIDA (en Markdown) ===
 ## Reporte de Auditoría: {titulo} (ID: {page_id})
 
-### 1. Diagnóstico general
+{verification_format}### 1. Diagnóstico general
 - Alineación con la voz de marca.
 - Errores críticos encontrados (ortografía, texto placeholder/repetido, datos desactualizados, mezclas de tú/usted).
 
 ### 2. Tabla comparativa de mejoras editoriales
 Tabla Markdown con exactamente las columnas:
 | Sección / Bloque | Texto original | Propuesta mejorada | Motivo del cambio |
-(Incluye únicamente los bloques que requieran corrección o mejora real; no modifiques datos legales o fechas históricas sin marcarlos como [Revisión manual].)
+(Incluye únicamente los bloques que requieran corrección o mejora real, iniciando `Sección / Bloque` con `H-01`, `H-02`, etc.; no modifiques datos legales o fechas históricas sin marcarlos como [Revisión manual].)
 
 ### 3. Ajustes de estructura y jerarquía en Elementor (SEO)
-Lista concreta de ajustes de etiquetas HTML (H1, H2, H3, P) para mejorar la jerarquía, semántica y legibilidad.
+Lista concreta de ajustes de etiquetas HTML (H1, H2, H3, P) con código consecutivo (`[H-XX]`) para mejorar la jerarquía, semántica y legibilidad.
 """
 
 
@@ -414,18 +450,248 @@ def sanitize_filename(title: str) -> str:
     return re.sub(r'[\\/:*?"<>|]', "", title).strip()
 
 
-def validate_report_markdown(text: str) -> list[str]:
-    """Valida estructura mínima de 3 secciones y ausencia de caracteres rotos."""
+def validate_report_markdown(text: str, comparative: bool = False) -> list[str]:
+    """Valida estructura mínima de 3 secciones (y verificación en modo comparativo)."""
     issues: list[str] = []
     if not text.strip():
         issues.append("El reporte está vacío.")
         return issues
     if "\ufffd" in text:
         issues.append("Contiene carácter de reemplazo Unicode (\\ufffd).")
+    if comparative and not VERIFICATION_SECTION_RE.search(text):
+        issues.append("Falta la sección comparativa: 0. Verificación de correcciones.")
     for label, pattern in SECTION_PATTERNS:
         if not pattern.search(text):
             issues.append(f"Falta la sección obligatoria: {label}.")
     return issues
+
+
+# ---------------------------------------------------------------------------
+# Línea base inmutable, archivado de versiones y métricas de verificación
+# ---------------------------------------------------------------------------
+
+def get_baseline_dir(base_dir: Path) -> Path:
+    """Devuelve la ruta historial/linea_base del sitio."""
+    return base_dir / HISTORY_DIR_NAME / BASELINE_DIR_NAME
+
+
+def baseline_exists(base_dir: Path) -> bool:
+    """Indica si ya existe una línea base congelada para el sitio."""
+    bdir = get_baseline_dir(base_dir)
+    if (bdir / "metadatos.json").is_file():
+        return True
+    if (bdir / "resumen_ejecutivo_sitio.md").is_file():
+        return True
+    brep = bdir / "reportes"
+    return brep.is_dir() and any(brep.glob("*.md"))
+
+
+def freeze_baseline(
+    base_dir: Path,
+    output_dir: Path,
+    summary_file: Path,
+    dry_run: bool = False,
+) -> int:
+    """Congela los reportes actuales y resumen en historial/linea_base/ sin sobrescribir."""
+    bdir = get_baseline_dir(base_dir)
+    if baseline_exists(base_dir):
+        print(f"Línea base inmutable ya existe en {bdir}; no se modificó.")
+        return 0
+
+    reports = list_report_files(output_dir)
+    has_summary = summary_file.is_file()
+    if not reports and not has_summary:
+        print(
+            f"No se encontraron reportes en {output_dir} ni resumen en {summary_file}; "
+            "no se creó línea base."
+        )
+        return 0
+
+    if dry_run:
+        res_txt = "sí" if has_summary else "no"
+        print(
+            f"Línea base (--dry-run): se congelarían {len(reports)} reporte(s) "
+            f"(incluye resumen ejecutivo: {res_txt}) en {bdir}. No se escribieron archivos."
+        )
+        return 0
+
+    if reports:
+        brep_dir = bdir / "reportes"
+        brep_dir.mkdir(parents=True, exist_ok=True)
+        for rep in reports:
+            shutil.copy2(rep, brep_dir / rep.name)
+    else:
+        bdir.mkdir(parents=True, exist_ok=True)
+
+    if has_summary:
+        shutil.copy2(summary_file, bdir / "resumen_ejecutivo_sitio.md")
+
+    now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    meta = {
+        "fecha_congelacion": now_iso,
+        "version_base": 1,
+        "total_reportes": len(reports),
+        "incluye_resumen": has_summary,
+    }
+    (bdir / "metadatos.json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    print(
+        f"OK -> Línea base inmutable congelada en {bdir} "
+        f"({len(reports)} reporte(s), resumen={'sí' if has_summary else 'no'})."
+    )
+    return 0
+
+
+def find_existing_report(
+    output_dir: Path,
+    page: dict[str, Any],
+    prev_state: dict[str, Any] | None,
+) -> Path | None:
+    """Localiza el reporte vigente previo para una página si existe en disco."""
+    page_id = page.get("id")
+    nombre_limpio = sanitize_filename(str(page.get("titulo", "sin_titulo")))
+    expected = output_dir / f"{page_id}_{nombre_limpio}.md"
+    if expected.is_file():
+        return expected
+
+    if isinstance(prev_state, dict):
+        rel = str(prev_state.get("archivo_reporte", "")).strip()
+        if rel:
+            candidate = output_dir.parent / rel
+            if candidate.is_file():
+                return candidate
+            alt = output_dir / Path(rel).name
+            if alt.is_file():
+                return alt
+
+    if output_dir.is_dir() and page_id is not None:
+        matches = sorted(output_dir.glob(f"{page_id}_*.md"))
+        if matches:
+            return matches[0]
+    return None
+
+
+def get_highest_archived_version(base_dir: Path, page_id: int | str) -> int:
+    """Devuelve el número de versión más alto archivado en historial/reportes/."""
+    archive_dir = base_dir / HISTORY_DIR_NAME / "reportes"
+    if not archive_dir.is_dir():
+        return 0
+    pid_str = str(page_id)
+    highest = 0
+    for path in archive_dir.glob("*.md"):
+        m = ARCHIVE_FILENAME_RE.match(path.name)
+        if m and m.group(1) == pid_str:
+            highest = max(highest, int(m.group(2)))
+    return highest
+
+
+def archive_previous_report(
+    base_dir: Path,
+    existing_report: Path,
+    page_id: int | str,
+    prev_version: int,
+    prev_audit_iso: str | None = None,
+) -> Path:
+    """Archiva la versión anterior en historial/reportes/<id>_v<N>_<YYYY-MM-DD>.md."""
+    archive_dir = base_dir / HISTORY_DIR_NAME / "reportes"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+
+    date_str = ""
+    if prev_audit_iso and len(prev_audit_iso) >= 10 and re.match(r"^\d{4}-\d{2}-\d{2}", prev_audit_iso):
+        date_str = prev_audit_iso[:10]
+    else:
+        ts = existing_report.stat().st_mtime
+        date_str = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone().strftime("%Y-%m-%d")
+
+    version_num = max(1, int(prev_version))
+    dest = archive_dir / f"{page_id}_v{version_num}_{date_str}.md"
+    if dest.exists():
+        version_num = max(version_num, get_highest_archived_version(base_dir, page_id)) + 1
+        dest = archive_dir / f"{page_id}_v{version_num}_{date_str}.md"
+
+    shutil.copy2(existing_report, dest)
+    return dest
+
+
+def parse_verification_counts(markdown_text: str) -> dict[str, int]:
+    """Cuenta estados ✅ Corregido, ⚠️ Parcial, ❌ Pendiente y 🆕 Nuevo en la sección 0."""
+    counts = {"corregidos": 0, "parciales": 0, "pendientes": 0, "nuevos": 0}
+    match = VERIFICATION_SECTION_RE.search(markdown_text)
+    if not match:
+        return counts
+
+    after = markdown_text[match.end():]
+    next_sec = re.search(r"^###\s*1\.", after, re.MULTILINE)
+    section_body = after[: next_sec.start()] if next_sec else after
+
+    for line in section_body.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|") or stripped.count("|") < 3:
+            continue
+        if re.match(r"^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$", stripped):
+            continue
+        lower = stripped.lower()
+        if "hallazgo previo" in lower and "estado" in lower:
+            continue
+        if "✅" in stripped or re.search(r"\bcorregido\b", lower):
+            counts["corregidos"] += 1
+        elif "⚠" in stripped or re.search(r"\bparcial\b", lower):
+            counts["parciales"] += 1
+        elif "❌" in stripped or re.search(r"\bpendiente\b", lower):
+            counts["pendientes"] += 1
+        elif "🆕" in stripped or re.search(r"\bnuevo\b", lower):
+            counts["nuevos"] += 1
+
+    return counts
+
+
+def compute_progress_stats(state: dict[str, Any]) -> dict[str, Any]:
+    """Calcula estadísticas globales de progreso de correcciones desde estado_monitoreo.json."""
+    totals = {
+        "corregidos": 0,
+        "parciales": 0,
+        "pendientes": 0,
+        "nuevos": 0,
+        "paginas_verificadas": 0,
+        "porcentaje_resueltos": 0.0,
+        "detalle_paginas": [],
+    }
+    for pid, info in sorted(state.get("paginas", {}).items(), key=lambda x: str(x[0])):
+        if not isinstance(info, dict):
+            continue
+        ver = info.get("verificacion")
+        if not isinstance(ver, dict):
+            continue
+        c = int(ver.get("corregidos", 0))
+        pa = int(ver.get("parciales", 0))
+        pe = int(ver.get("pendientes", 0))
+        nu = int(ver.get("nuevos", 0))
+        if (c + pa + pe + nu) == 0 and int(info.get("version", 1)) <= 1:
+            continue
+        totals["paginas_verificadas"] += 1
+        totals["corregidos"] += c
+        totals["parciales"] += pa
+        totals["pendientes"] += pe
+        totals["nuevos"] += nu
+        totals["detalle_paginas"].append(
+            {
+                "id": info.get("id", pid),
+                "titulo": info.get("titulo", f"ID {pid}"),
+                "version": int(info.get("version", 1)),
+                "corregidos": c,
+                "parciales": pa,
+                "pendientes": pe,
+                "nuevos": nu,
+            }
+        )
+
+    denom = totals["corregidos"] + totals["parciales"] + totals["pendientes"]
+    if denom > 0:
+        totals["porcentaje_resueltos"] = round((totals["corregidos"] / denom) * 100.0, 1)
+    return totals
 
 
 def save_report(report_dir: Path, page: dict[str, Any], markdown_text: str) -> Path:
@@ -517,9 +783,28 @@ def build_summary_prompt(
     tone_guide: str,
     site_label: str,
     model: str,
+    progress_stats: dict[str, Any] | None = None,
 ) -> str:
     """Construye el prompt ejecutivo para consolidar los reportes del sitio."""
     today = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d")
+
+    stats = progress_stats or {"paginas_verificadas": 0}
+    if stats.get("paginas_verificadas", 0) > 0:
+        detail_lines = [
+            f"  - ID {d['id']} ({d['titulo']}, v{d['version']}): "
+            f"✅ {d['corregidos']} | ⚠️ {d['parciales']} | ❌ {d['pendientes']} | 🆕 {d['nuevos']}"
+            for d in stats.get("detalle_paginas", [])
+        ]
+        progress_block = (
+            f"Páginas con verificación comparativa: {stats['paginas_verificadas']}\n"
+            f"Totales globales -> ✅ Corregidos: {stats['corregidos']} | "
+            f"⚠️ Parciales: {stats['parciales']} | ❌ Pendientes: {stats['pendientes']} | "
+            f"🆕 Nuevos: {stats['nuevos']}\n"
+            f"Porcentaje de hallazgos resueltos: {stats['porcentaje_resueltos']}%\n"
+            + "\n".join(detail_lines)
+        )
+    else:
+        progress_block = "Línea base inicial (v1) — aún no hay reauditorías comparativas registradas."
 
     inventory_lines: list[str] = []
     report_sections: list[str] = []
@@ -548,6 +833,9 @@ Tu tarea es consolidar un Resumen Ejecutivo priorizado del sitio **{site_label}*
 === GUÍA DE TONO Y ESTILO (REFERENCIA) ===
 {tone_block}
 
+=== PROGRESO DE CORRECCIONES CALCULADO (USA ESTAS CIFRAS EXACTAS) ===
+{progress_block}
+
 === INVENTARIO EXACTO DE REPORTES Y ENLACES (USA ESTOS ENLACES LITERALES) ===
 {inventory_block}
 
@@ -561,6 +849,9 @@ Tu tarea es consolidar un Resumen Ejecutivo priorizado del sitio **{site_label}*
 # Resumen Ejecutivo de Auditoría Editorial — {site_label}
 
 Consolidación priorizada de los **{len(reports)} reportes individuales** del sitio (referencia de voz: [guia_tono.md](guia_tono.md)).
+
+## Progreso de Correcciones
+Incluye los totales exactos suministrados (`✅ Corregidos`, `⚠️ Parciales`, `❌ Pendientes`, `🆕 Nuevos` y `%` de hallazgos resueltos). Si es línea base inicial (v1), indícalo claramente.
 
 ## 1. Cobertura e indicadores generales
 - **Páginas incluidas en este resumen:** **{len(reports)}**
@@ -659,7 +950,14 @@ def generate_executive_summary(
         f"(proveedores: {' -> '.join(providers)} | modelo: {model})..."
     )
 
-    prompt = build_summary_prompt(reports, tone_guide, site_label, model)
+    progress_stats = compute_progress_stats(state)
+    prompt = build_summary_prompt(
+        reports,
+        tone_guide,
+        site_label,
+        model,
+        progress_stats=progress_stats,
+    )
     summary_text, used_provider = call_gemini_api(
         prompt=prompt,
         api_key=api_key,
@@ -776,15 +1074,55 @@ def run_audit(
         print(f"Auditando [{page_id}] {titulo}...")
 
         try:
-            prompt = build_audit_prompt(guia_tono, page)
+            prev_state = state.get("paginas", {}).get(page_id)
+            existing_report = find_existing_report(output_dir, page, prev_state)
+            previous_report_text: str | None = None
+            prev_version = 0
+            next_version = 1
+            if existing_report is not None:
+                previous_report_text = existing_report.read_text(encoding="utf-8-sig").strip()
+                archived_max = get_highest_archived_version(resolved_base, page["id"])
+                state_ver = int(prev_state.get("version", 1)) if isinstance(prev_state, dict) else 1
+                prev_version = max(1, state_ver, archived_max)
+                next_version = prev_version + 1
+                print(
+                    f"  Modo auditoría comparativa (v{prev_version} -> v{next_version}) "
+                    f"usando {existing_report.name}."
+                )
+
+            prompt = build_audit_prompt(
+                guia_tono,
+                page,
+                previous_report=previous_report_text,
+                next_version=next_version,
+            )
             report_text, used_provider = call_gemini_api(
                 prompt=prompt,
                 api_key=api_key,
                 model=model,
                 provider_mode=provider_mode,
             )
-            issues = validate_report_markdown(report_text)
+            is_comparative = bool(previous_report_text)
+            issues = validate_report_markdown(report_text, comparative=is_comparative)
+
+            if existing_report is not None:
+                prev_iso = prev_state.get("ultima_auditoria") if isinstance(prev_state, dict) else None
+                archived_path = archive_previous_report(
+                    base_dir=resolved_base,
+                    existing_report=existing_report,
+                    page_id=page["id"],
+                    prev_version=prev_version,
+                    prev_audit_iso=prev_iso,
+                )
+                print(f"  Versión anterior archivada en {archived_path}")
+
             output_path = save_report(output_dir, page, report_text)
+            if (
+                existing_report is not None
+                and existing_report.resolve() != output_path.resolve()
+                and existing_report.exists()
+            ):
+                existing_report.unlink()
 
             if issues:
                 failures += 1
@@ -795,7 +1133,7 @@ def run_audit(
             else:
                 now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
                 state["ultima_ejecucion"] = now_iso
-                state.setdefault("paginas", {})[page_id] = {
+                page_record: dict[str, Any] = {
                     "id": page["id"],
                     "titulo": titulo,
                     "url": page.get("url", ""),
@@ -803,10 +1141,14 @@ def run_audit(
                     "ultima_auditoria": now_iso,
                     "archivo_reporte": format_relative_path(output_path, base_dir=base_dir),
                     "modelo": model,
+                    "version": next_version,
                 }
+                if is_comparative:
+                    page_record["verificacion"] = parse_verification_counts(report_text)
+                state.setdefault("paginas", {})[page_id] = page_record
                 save_monitoring_state(state_file, state)
                 updated_count += 1
-                print(f"  OK ({used_provider}) -> Guardado en {output_path}")
+                print(f"  OK ({used_provider}, v{next_version}) -> Guardado en {output_path}")
         except Exception as exc:  # noqa: BLE001 - reporta error limpio sin exponer clave
             failures += 1
             print(f"  ERROR al auditar [{page_id}] {titulo}: {exc}")
@@ -840,6 +1182,10 @@ def run_audit(
         except Exception as exc:  # noqa: BLE001 - reporta error limpio sin exponer clave
             summary_rc = 1
             print(f"ERROR al generar resumen ejecutivo: {exc}")
+
+    if summary_rc == 0 and should_summarize and not baseline_exists(resolved_base):
+        if list_report_files(output_dir):
+            freeze_baseline(resolved_base, output_dir, resolved_summary, dry_run=False)
 
     return 1 if (failures or summary_rc != 0) else 0
 
@@ -943,6 +1289,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Ejecuta mapa_urls.md y genera reporte_seguridad.md (enlaces rotos, diff y consistencia con Gemini).",
     )
     parser.add_argument(
+        "--freeze-baseline",
+        action="store_true",
+        help="Congela los reportes actuales y resumen_ejecutivo_sitio.md en historial/linea_base/ (inmutable).",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=None,
@@ -997,6 +1348,14 @@ def main(argv: list[str] | None = None) -> int:
             output_dir,
             summary_file,
         ) = resolve_audit_paths(args)
+
+        if args.freeze_baseline:
+            return freeze_baseline(
+                base_dir=base_dir,
+                output_dir=output_dir,
+                summary_file=summary_file,
+                dry_run=args.dry_run,
+            )
 
         if args.url_map or args.security:
             if args.sync:
