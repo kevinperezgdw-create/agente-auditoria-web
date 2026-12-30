@@ -29,6 +29,18 @@ MASTER_DOCS = (
         "ruta": "resumen_ejecutivo_sitio.md",
     },
     {
+        "id": "mapa_urls",
+        "titulo": "Mapa de URLs",
+        "descripcion": "Enlaces internos, huérfanas y grafo",
+        "ruta": "mapa_urls.md",
+    },
+    {
+        "id": "seguridad",
+        "titulo": "Seguridad y anomalías",
+        "descripcion": "Enlaces rotos, cambios y consistencia",
+        "ruta": "reporte_seguridad.md",
+    },
+    {
         "id": "guia_tono",
         "titulo": "Guía de tono",
         "descripcion": "Referencia única de voz institucional",
@@ -430,7 +442,10 @@ class VisorRequestHandler(BaseHTTPRequestHandler):
             return
 
         lower_path = urllib.parse.unquote(path).lower()
-        if any(token in lower_path for token in ("config", ".env", "..", "\\")):
+        if any(
+            token in lower_path
+            for token in ("config", ".env", "paginas_limpias", "..", "\\")
+        ):
             self._send_json(403, {"error": "Acceso denegado."})
             return
 

@@ -12,6 +12,7 @@ import html
 import json
 import os
 import re
+import shutil
 import sys
 import urllib.error
 import urllib.parse
@@ -192,13 +193,45 @@ def clean_text(raw_text: str) -> str:
     return " ".join(html.unescape(raw_text).split())
 
 
-class ElementorHTMLParser(HTMLParser):
-    """Extrae bloques editoriales (h1-h6, p, li y a.elementor-button) en orden."""
+def _normalize_host(url: str) -> str:
+    """Devuelve el dominio en minúsculas sin prefijo www."""
+    if not url:
+        return ""
+    host = (urllib.parse.urlsplit(url).hostname or "").strip().lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return host
 
-    def __init__(self) -> None:
+
+def _resolve_href(raw_href: str, page_url: str) -> str | None:
+    """Resuelve enlaces http/https válidos e ignora anclas, mailto, tel o javascript."""
+    href = (raw_href or "").strip()
+    if not href or href.startswith("#"):
+        return None
+    lower = href.lower()
+    if lower.startswith(("javascript:", "mailto:", "tel:", "data:")):
+        return None
+    resolved = urllib.parse.urljoin(page_url, href) if page_url else href
+    parsed = urllib.parse.urlsplit(resolved)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    return resolved
+
+
+class ElementorHTMLParser(HTMLParser):
+    """Extrae bloques editoriales (h1-h6, p, li, boton_cta), enlaces e imágenes."""
+
+    def __init__(self, page_url: str = "", site_host: str = "") -> None:
         super().__init__(convert_charrefs=True)
+        self.page_url = (page_url or "").strip()
+        self.site_host = (site_host or _normalize_host(self.page_url)).strip().lower()
         self.blocks: list[dict[str, str]] = []
+        self.links: list[dict[str, str]] = []
+        self.images: list[dict[str, str]] = []
         self.stack: list[tuple[str, str, list[str]]] = []
+        self._link_stack: list[dict[str, Any]] = []
+        self._seen_links: set[tuple[str, str, str]] = set()
+        self._seen_images: set[tuple[str, str]] = set()
         self.skip_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -208,16 +241,66 @@ class ElementorHTMLParser(HTMLParser):
             return
         if self.skip_depth > 0:
             return
-        if t == "br" and self.stack:
-            self.stack[-1][2].append(" ")
+        if t == "br":
+            if self.stack:
+                self.stack[-1][2].append(" ")
+            if self._link_stack:
+                self._link_stack[-1]["buffer"].append(" ")
             return
 
-        attr_map = dict(attrs)
-        classes = (attr_map.get("class") or "").split()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        classes = attr_map.get("class", "").split()
+
         if t in HEADING_AND_TEXT_TAGS:
             self.stack.append((t, t, []))
         elif t == "a" and "elementor-button" in classes:
             self.stack.append(("a", "boton_cta", []))
+
+        if t == "a":
+            resolved = _resolve_href(attr_map.get("href", ""), self.page_url)
+            if resolved:
+                link_host = _normalize_host(resolved)
+                tipo = (
+                    "interno"
+                    if self.site_host and link_host == self.site_host
+                    else "externo"
+                )
+                fallback_text = clean_text(
+                    attr_map.get("aria-label", "") or attr_map.get("title", "")
+                )
+                self._link_stack.append(
+                    {
+                        "href": resolved,
+                        "tipo": tipo,
+                        "buffer": [],
+                        "fallback": fallback_text,
+                    }
+                )
+            else:
+                self._link_stack.append({"href": None, "buffer": [], "fallback": ""})
+
+        elif t == "img":
+            alt = clean_text(attr_map.get("alt", ""))
+            if alt and self._link_stack and not self._link_stack[-1]["fallback"]:
+                self._link_stack[-1]["fallback"] = alt
+
+            raw_src = attr_map.get("src", "").strip()
+            if not raw_src or raw_src.lower().startswith("data:image/"):
+                raw_src = (
+                    attr_map.get("data-src", "").strip()
+                    or attr_map.get("data-lazy-src", "").strip()
+                    or attr_map.get("data-orig-file", "").strip()
+                )
+            if raw_src and not raw_src.lower().startswith("data:"):
+                resolved_src = (
+                    urllib.parse.urljoin(self.page_url, raw_src)
+                    if self.page_url
+                    else raw_src
+                )
+                key = (resolved_src, alt)
+                if key not in self._seen_images:
+                    self._seen_images.add(key)
+                    self.images.append({"src": resolved_src, "alt": alt})
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -226,6 +309,21 @@ class ElementorHTMLParser(HTMLParser):
             return
         if self.skip_depth > 0:
             return
+
+        if t == "a" and self._link_stack:
+            link_entry = self._link_stack.pop()
+            if link_entry.get("href"):
+                text = clean_text("".join(link_entry["buffer"])) or link_entry["fallback"]
+                key = (link_entry["href"], text, link_entry["tipo"])
+                if key not in self._seen_links:
+                    self._seen_links.add(key)
+                    self.links.append(
+                        {
+                            "href": link_entry["href"],
+                            "texto": text,
+                            "tipo": link_entry["tipo"],
+                        }
+                    )
 
         for idx in range(len(self.stack) - 1, -1, -1):
             if self.stack[idx][0] == t:
@@ -236,20 +334,44 @@ class ElementorHTMLParser(HTMLParser):
                 break
 
     def handle_data(self, data: str) -> None:
-        if self.skip_depth == 0 and self.stack:
-            self.stack[-1][2].append(data)
+        if self.skip_depth == 0:
+            if self.stack:
+                self.stack[-1][2].append(data)
+            if self._link_stack:
+                self._link_stack[-1]["buffer"].append(data)
+
+
+def extract_page_elements(
+    rendered_html: str,
+    page_url: str = "",
+    site_host: str = "",
+) -> tuple[list[dict[str, str]], list[dict[str, str]], list[dict[str, str]]]:
+    """Extrae (bloques, enlaces, imagenes) desde HTML renderizado de WordPress/Elementor."""
+    parser = ElementorHTMLParser(page_url=page_url, site_host=site_host)
+    parser.feed(rendered_html or "")
+    parser.close()
+    return parser.blocks, parser.links, parser.images
 
 
 def extract_blocks(rendered_html: str) -> list[dict[str, str]]:
     """Extrae bloques limpios desde el HTML renderizado de WordPress/Elementor."""
-    parser = ElementorHTMLParser()
-    parser.feed(rendered_html or "")
-    parser.close()
-    return parser.blocks
+    bloques, _, _ = extract_page_elements(rendered_html)
+    return bloques
 
 
-def clean_wp_pages(raw_pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def clean_wp_pages(
+    raw_pages: list[dict[str, Any]],
+    site_url: str = "",
+) -> list[dict[str, Any]]:
     """Transforma la respuesta cruda de WordPress al esquema de paginas_limpias.json."""
+    site_host = _normalize_host(site_url)
+    if not site_host:
+        for raw_page in raw_pages:
+            if isinstance(raw_page, dict) and raw_page.get("link"):
+                site_host = _normalize_host(str(raw_page.get("link", "")))
+                if site_host:
+                    break
+
     cleaned: list[dict[str, Any]] = []
     for raw_page in raw_pages:
         if not isinstance(raw_page, dict):
@@ -257,24 +379,34 @@ def clean_wp_pages(raw_pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         title_obj = raw_page.get("title") or {}
         content_obj = raw_page.get("content") or {}
         titulo = clean_text(str(title_obj.get("rendered", "")))
+        page_url = str(raw_page.get("link", "")).strip()
         rendered_html = str(content_obj.get("rendered", ""))
-        bloques = extract_blocks(rendered_html)
+        bloques, enlaces, imagenes = extract_page_elements(
+            rendered_html,
+            page_url=page_url,
+            site_host=site_host,
+        )
         cleaned.append(
             {
                 "id": raw_page.get("id"),
                 "titulo": titulo,
-                "url": str(raw_page.get("link", "")).strip(),
+                "url": page_url,
                 "ultima_modificacion": raw_page.get("modified"),
                 "total_bloques": len(bloques),
                 "bloques": bloques,
+                "enlaces": enlaces,
+                "imagenes": imagenes,
             }
         )
     return cleaned
 
 
 def save_clean_pages(pages: list[dict[str, Any]], output_path: Path) -> None:
-    """Guarda paginas_limpias.json en UTF-8 sin BOM."""
+    """Respalda la versión previa en *_prev.json y guarda paginas_limpias.json en UTF-8 sin BOM."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    if output_path.is_file():
+        prev_path = output_path.with_name(f"{output_path.stem}_prev{output_path.suffix}")
+        shutil.copy2(output_path, prev_path)
     output_path.write_text(
         json.dumps(pages, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -300,7 +432,7 @@ def sync_wp_pages(
         wp_app_password=cfg["wp_app_password"],
         timeout=timeout,
     )
-    cleaned_pages = clean_wp_pages(raw_pages)
+    cleaned_pages = clean_wp_pages(raw_pages, site_url=cfg["wp_url"])
     save_clean_pages(cleaned_pages, resolved_output)
     print(
         f"Sincronización WordPress (GET) completada desde {cfg['wp_url']}: "

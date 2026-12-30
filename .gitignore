@@ -7,7 +7,10 @@ config.json
 sitios/
 estado_monitoreo.json
 paginas_limpias.json
+paginas_limpias_prev.json
 resumen_ejecutivo_sitio.md
+mapa_urls.md
+reporte_seguridad.md
 reportes/
 abrir_visor.bat
 

@@ -58,6 +58,16 @@ Las páginas sin cambios se omiten automáticamente.
   ```powershell
   python agente_auditor.py --site <nombre> --sync --incremental --no-summary
   ```
+- **Generar Mapa de URLs contextuales** (100 % Python estándar, `0` consumo de Gemini):
+  ```powershell
+  python agente_auditor.py --site <nombre> --url-map --dry-run
+  python agente_auditor.py --site <nombre> --sync --url-map
+  ```
+- **Ejecutar Seguridad editorial y anomalías** (incluye `mapa_urls.md`, verificador `HEAD`/`GET` de enlaces rotos, diff contra `paginas_limpias_prev.json` y consistencia de datos clave con Gemini):
+  ```powershell
+  python agente_auditor.py --site <nombre> --security --dry-run
+  python agente_auditor.py --site <nombre> --sync --security
+  ```
 *(Omitir `--site <nombre>` para operar sobre los archivos en la raíz del proyecto. Sin `--dry-run` ni `--no-summary`, el resumen ejecutivo se genera automáticamente cuando se audita al menos 1 página o cuando falta `resumen_ejecutivo_sitio.md` y existen reportes en `reportes/`.)*
 
 Opciones útiles:
@@ -95,7 +105,8 @@ El archivo se almacena en UTF-8 sin BOM con la estructura:
    - `### 2. Tabla comparativa de mejoras editoriales`
    - `### 3. Ajustes de estructura y jerarquía en Elementor (SEO)`
 3. Si se generó o actualizó `resumen_ejecutivo_sitio.md`, confirmar que esté en UTF-8 sin BOM, incluya Prioridad Alta, Prioridad Media, Prioridad Baja/SEO y el consolidado de `[Revisión manual]`, y que los enlaces `[Ver reporte](reportes/...)` correspondan a archivos existentes en `reportes/`.
-4. Confirmar que no se modificó `guia_tono.md`, no se expusieron credenciales y no se realizó ninguna escritura en WordPress.
+4. Si se ejecutaron `--url-map` o `--security`, confirmar que `mapa_urls.md` y `reporte_seguridad.md` existan en UTF-8 sin BOM (aparecen automáticamente en el menú lateral del visor local cuando existen en la carpeta del sitio).
+5. Confirmar que no se modificó `guia_tono.md`, no se expusieron credenciales y no se realizó ninguna escritura en WordPress.
 
 ## 6. Arquitectura modular y replicación en otros sitios
 El módulo `wp_extractor.py` está integrado con `load_pages` en `agente_auditor.py` usando únicamente librería estándar de Python:

@@ -21,15 +21,17 @@ flowchart LR
 
 | Archivo / Carpeta | Rol en el sistema |
 | :--- | :--- |
-| [wp_extractor.py](wp_extractor.py) | Conector **solo lectura (`GET`)** a `/wp-json/wp/v2/pages`. Maneja paginación (`X-WP-TotalPages`), Basic Auth opcional y limpieza HTML de Elementor (`h1`–`h6`, `p`, `li`, `a.elementor-button` como `boton_cta`). |
-| [agente_auditor.py](agente_auditor.py) | Orquestador principal CLI. Gestiona `--sync`, detección incremental contra `estado_monitoreo.json`, envío seguro a Gemini (`x-goog-api-key` con respaldo automático `ai_studio` → `vertex_express` y reintentos con backoff ante HTTP `429`/`503`), validación de 3 secciones, generación automática de `resumen_ejecutivo_sitio.md` (`--summary` / `--no-summary`) y escritura UTF-8 sin BOM. |
+| [wp_extractor.py](wp_extractor.py) | Conector **solo lectura (`GET`)** a `/wp-json/wp/v2/pages`. Maneja paginación (`X-WP-TotalPages`), Basic Auth opcional, limpieza HTML de Elementor (`h1`–`h6`, `p`, `li`, `a.elementor-button` como `boton_cta`), extracción de `enlaces` (`interno`/`externo`) e `imagenes` (`src`/`alt`) y respaldo previo automático en `paginas_limpias_prev.json`. |
+| [agente_auditor.py](agente_auditor.py) | Orquestador principal CLI. Gestiona `--sync`, detección incremental contra `estado_monitoreo.json`, envío seguro a Gemini (`x-goog-api-key` con respaldo automático `ai_studio` → `vertex_express` y reintentos con backoff ante HTTP `429`/`503`), validación de 3 secciones, generación automática de `resumen_ejecutivo_sitio.md` (`--summary` / `--no-summary`), `--url-map`, `--security` y escritura UTF-8 sin BOM. |
+| [modulos/mapa_urls.py](modulos/mapa_urls.py) | Analizador de enlaces contextuales internos y externos (100 % Python estándar, 0 consumo de Gemini). Genera `mapa_urls.md` con inventario, páginas huérfanas, callejones sin salida y grafo `Origen → Destinos`. |
+| [modulos/seguridad.py](modulos/seguridad.py) | Verificador de enlaces rotos (`HEAD` con fallback `GET` ligero), dominios externos inusuales, diff contra `paginas_limpias_prev.json` y consistencia de datos clave con Gemini. Genera `reporte_seguridad.md`. |
 | [guia_tono.md](guia_tono.md) | **Fuente única de voz y estilo editorial.** Define personalidad, emisor/receptor, vocabulario clave, reglas de oro y prohibiciones. |
 | [estado_monitoreo.json](estado_monitoreo.json) | Memoria incremental del sistema (`id` y `ultima_modificacion`). Permite omitir páginas sin cambios y ahorrar cuota de API. |
 | [GEMINI.md](GEMINI.md) | Regla permanente del workspace (estándares de reportes, solo lectura en WordPress y protección de credenciales). |
 | [.agents/skills/monitoreo-editorial/SKILL.md](.agents/skills/monitoreo-editorial/SKILL.md) | Workflow repetible listo para ejecutarse en Antigravity (`/monitoreo-editorial`). |
 | [config.example.json](config.example.json) | Plantilla segura de configuración **sin credenciales reales** para clonar en nuevos sitios. |
 | [.gitignore](.gitignore) | Bloquea `sitios/`, `config.json`, archivos `.env*`, salidas locales, cachés y temporales para evitar filtraciones en Git. |
-| `sitios/<nombre>/` | Espacios aislados multi-sitio (no versionados). Cada sitio contiene su propio `config.json`, `guia_tono.md`, `estado_monitoreo.json`, `paginas_limpias.json`, `reportes/` y opcionalmente `resumen_ejecutivo_sitio.md`. |
+| `sitios/<nombre>/` | Espacios aislados multi-sitio (no versionados). Cada sitio contiene su propio `config.json`, `guia_tono.md`, `estado_monitoreo.json`, `paginas_limpias.json`, `paginas_limpias_prev.json`, `reportes/`, `mapa_urls.md`, `reporte_seguridad.md` y opcionalmente `resumen_ejecutivo_sitio.md`. |
 | `paginas_limpias.json` | Inventario normalizado generado automáticamente por `wp_extractor.py` (UTF-8 sin BOM). |
 | `reportes/` | Reportes individuales `<id>_<titulo>.md` con 3 secciones: Diagnóstico, Tabla comparativa y Ajustes SEO en Elementor. |
 | [resumen_ejecutivo_sitio.md](resumen_ejecutivo_sitio.md) | Consolidación priorizada de hallazgos de todo el sitio (Alta, Media y Baja/SEO). |
@@ -98,6 +100,9 @@ Crea `sitios/mi-sitio/` copiando `config.example.json` → `config.json` y `guia
 | **Auditar usando solo el `paginas_limpias.json` local del sitio** | `python agente_auditor.py --site mi-sitio --incremental` |
 | **Simular consolidación del resumen ejecutivo** (`0` consumo de Gemini) | `python agente_auditor.py --site mi-sitio --summary --dry-run` |
 | **Generar solo `resumen_ejecutivo_sitio.md`** (desde `reportes/`, sin re-auditar) | `python agente_auditor.py --site mi-sitio --summary` |
+| **Generar Mapa de URLs contextuales** (`0` consumo de Gemini) | `python agente_auditor.py --site mi-sitio --url-map` |
+| **Simular Mapa de URLs y Seguridad editorial** (`0` peticiones externas / Gemini) | `python agente_auditor.py --site mi-sitio --security --dry-run` |
+| **Ejecutar Mapa de URLs + Seguridad y anomalías** (enlaces rotos, diff y consistencia) | `python agente_auditor.py --site mi-sitio --sync --security` |
 | **Auditar omitiendo la generación del resumen ejecutivo** | `python agente_auditor.py --site mi-sitio --sync --incremental --no-summary` |
 | **Ajustar pausa o modelo** | `python agente_auditor.py --site mi-sitio --sync --incremental --delay 6 --model gemini-3.5-flash-lite` |
 | **Abrir visor web local multi-sitio** | `python visor_reportes.py` |

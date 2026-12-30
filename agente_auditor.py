@@ -21,6 +21,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from modulos.mapa_urls import generate_url_map
+from modulos.seguridad import generate_security_report
 from wp_extractor import resolve_site_dir, sync_wp_pages, validate_site_name
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
@@ -931,6 +933,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Omite la generación automática de resumen_ejecutivo_sitio.md al finalizar la auditoría.",
     )
     parser.add_argument(
+        "--url-map",
+        action="store_true",
+        help="Genera mapa_urls.md (100%% Python estándar, 0 consumo de Gemini).",
+    )
+    parser.add_argument(
+        "--security",
+        action="store_true",
+        help="Ejecuta mapa_urls.md y genera reporte_seguridad.md (enlaces rotos, diff y consistencia con Gemini).",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=None,
@@ -985,6 +997,34 @@ def main(argv: list[str] | None = None) -> int:
             output_dir,
             summary_file,
         ) = resolve_audit_paths(args)
+
+        if args.url_map or args.security:
+            if args.sync:
+                load_pages(pages_file, sync=True, config_path=config_file)
+            rc_map = generate_url_map(
+                pages_file=pages_file,
+                output_file=base_dir / "mapa_urls.md",
+                site_name=args.site,
+                dry_run=args.dry_run,
+            )
+            if args.security:
+                prev_pages_file = pages_file.with_name(
+                    f"{pages_file.stem}_prev{pages_file.suffix}"
+                )
+                rc_sec = generate_security_report(
+                    pages_file=pages_file,
+                    prev_pages_file=prev_pages_file,
+                    output_file=base_dir / "reporte_seguridad.md",
+                    config_file=config_file,
+                    api_key_loader=load_api_key,
+                    gemini_caller=call_gemini_api,
+                    model=args.model,
+                    provider_mode=args.provider,
+                    site_name=args.site,
+                    dry_run=args.dry_run,
+                )
+                return 1 if (rc_map or rc_sec) else 0
+            return rc_map
 
         if args.summary:
             return generate_executive_summary(
